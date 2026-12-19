@@ -53,7 +53,7 @@ typedef struct operand_t {
 	OpType type;
 	union {
 		struct {
-			int reg;
+			ut32 reg;
 			RegType reg_type;
 			ut16 sp_val;
 		};
@@ -89,6 +89,12 @@ typedef struct Opcode_t {
 	if (!(cond)) { \
 		return data; \
 	}
+
+// The operand tokeniser splits on ',' only, so an offset token keeps a
+// trailing ']' or pre-index '!'; evaluate just the leading number.
+static ut64 arm64_getnum(const char *tok) {
+	return rz_num_get_leading(NULL, tok, NULL);
+}
 
 static int get_mem_option(char *token) {
 	// values 4, 8, 12, are unused. XXX to adjust
@@ -330,7 +336,7 @@ static ut32 cb(ArmOp *op) {
 	} else {
 		return UT32_MAX;
 	}
-	// printf ("%s %d, %llu\n", op->mnemonic, op->operands[0].reg, op->operands[1].immediate);
+	// printf ("%s %d, %" PFMT64u "\n", op->mnemonic, op->operands[0].reg, op->operands[1].immediate);
 	ut32 imm = op->operands[1].immediate;
 	data = k | encode1reg(op) | ((imm & 0x1c) << 27) | ((imm & 0x1fe0) << 11);
 	data = data | ((imm & 0x1fe000) >> 5);
@@ -621,7 +627,7 @@ static ut32 bdot(ArmOp *op, ut64 addr, int k) {
 		if (n < 0) {
 			n *= -1;
 			a = (n << 3) - 1;
-			data |= (0xff - a) << 24;
+			data |= (ut32)(0xff - a) << 24;
 
 			a = calcNegOffset(n, 5);
 			data |= a << 16;
@@ -629,7 +635,7 @@ static ut32 bdot(ArmOp *op, ut64 addr, int k) {
 			a = calcNegOffset(n, 13);
 			data |= a << 8;
 		} else {
-			data |= (n & 31) << 27;
+			data |= (ut32)(n & 31) << 27;
 			data |= (0xff & (n >> 5)) << 16;
 			data |= (0xff & (n >> 13)) << 8;
 		}
@@ -880,9 +886,9 @@ static ut32 adr(ArmOp *op, int addr) {
 	}
 	data = 0x00000030;
 	data |= encode1reg(op);
-	ut8 b0 = at;
-	ut8 b1 = (at >> 3) & 0xff;
-	ut8 b2 = (at >> (8 + 7)) & 0xff;
+	ut32 b0 = at & 0xff;
+	ut32 b1 = (at >> 3) & 0xff;
+	ut32 b2 = (at >> (8 + 7)) & 0xff;
 	data += b0 << 29;
 	data += b1 << 16;
 	data += b2 << 24;
@@ -910,7 +916,7 @@ static ut32 exception(ArmOp *op, ut32 k) {
 	ut32 data = UT32_MAX;
 
 	if (op->operands[0].type == ARM_CONSTANT) {
-		int n = op->operands[0].immediate;
+		ut32 n = op->operands[0].immediate;
 		data = k;
 		data += (((n / 8) & 0xff) << 16);
 		data += n << 29; //((n >> 8) << 8);
@@ -1030,6 +1036,7 @@ static bool parseOperands(char *str, ArmOp *op) {
 		}
 		if (operand >= MAX_OPERANDS) {
 			RZ_LOG_ERROR("assembler: arm64: maximum number of operands reached.\n");
+			free(t);
 			return false;
 		}
 		op->operands[operand].type = ARM_NOTYPE;
@@ -1120,7 +1127,7 @@ static bool parseOperands(char *str, ArmOp *op) {
 				free(t);
 				return false;
 			}
-			op->operands[operand].shift_amount = rz_num_math(NULL, token);
+			op->operands[operand].shift_amount = arm64_getnum(token);
 			op->operands[operand].amount_present = true;
 			if (op->operands[operand].shift_amount > 63) {
 				free(t);
@@ -1143,12 +1150,13 @@ static bool parseOperands(char *str, ArmOp *op) {
 			}
 			if (!*token || !isdigit(*token)) {
 				if (present) {
+					free(t);
 					return false;
 				}
 				op->operands[operand].shift_amount = 0;
 				op->operands[operand].amount_present = false;
 			} else {
-				op->operands[operand].shift_amount = rz_num_math(NULL, token);
+				op->operands[operand].shift_amount = arm64_getnum(token);
 				op->operands[operand].amount_present = true;
 			}
 			operand++;
@@ -1170,7 +1178,7 @@ static bool parseOperands(char *str, ArmOp *op) {
 				// XZR
 				op->operands[operand].reg = 31;
 			} else {
-				op->operands[operand].reg = rz_num_math(NULL, token + 1);
+				op->operands[operand].reg = arm64_getnum(token + 1);
 			}
 
 			if (op->operands[operand].reg > 31) {
@@ -1191,7 +1199,7 @@ static bool parseOperands(char *str, ArmOp *op) {
 				op->operands[operand].reg = 31;
 				op->operands[operand].reg_type |= ARM_SP;
 			} else {
-				op->operands[operand].reg = rz_num_math(NULL, token + 1);
+				op->operands[operand].reg = arm64_getnum(token + 1);
 			}
 
 			if (op->operands[operand].reg > 31) {
@@ -1202,7 +1210,7 @@ static bool parseOperands(char *str, ArmOp *op) {
 		case 'v':
 			op->operands_count++;
 			op->operands[operand].type = ARM_FP;
-			op->operands[operand].reg = rz_num_math(NULL, token + 1);
+			op->operands[operand].reg = arm64_getnum(token + 1);
 			break;
 		case 's':
 		case 'S':
@@ -1268,7 +1276,7 @@ static bool parseOperands(char *str, ArmOp *op) {
 			}
 			op->operands_count++;
 			op->operands[operand].type = ARM_CONSTANT;
-			op->operands[operand].immediate = rz_num_math(NULL, token + 1);
+			op->operands[operand].immediate = arm64_getnum(token + 1);
 			op->operands[operand].preindex = token - t < index_bound;
 			break;
 		case '-':
@@ -1277,7 +1285,7 @@ static bool parseOperands(char *str, ArmOp *op) {
 		default:
 			op->operands_count++;
 			op->operands[operand].type = ARM_CONSTANT;
-			op->operands[operand].immediate = rz_num_math(NULL, token);
+			op->operands[operand].immediate = arm64_getnum(token);
 			op->operands[operand].preindex = token - t < index_bound;
 			break;
 		}

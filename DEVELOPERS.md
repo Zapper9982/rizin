@@ -9,6 +9,20 @@ By running `doxygen` in the root of this repository, it will autodetect the
 Doxyfile and generate HTML documentation into
 [doc/doxygen/html/index.html](./doc/doxygen/html/index.html).
 
+To get the same output CI produces, including the
+[Doxygen Awesome](https://github.com/jothepro/doxygen-awesome-css) theme, build
+the `doc` target instead:
+
+```bash
+meson setup build -Denable_doc=true
+ninja -C build doc
+```
+
+The documentation ends up in `build/doc/html/index.html`. Configuring with
+`-Dwerror=true` additionally turns every Doxygen diagnostic into an error, which
+is what the CI job does; it needs the same Doxygen version as CI (the one
+shipped by Ubuntu 24.04), since newer releases report more broken references.
+
 If you're contributing code or willing to update existing code, you should use the
 doxygen C-style comments to improve documentation and comments in code.
 See the [Doxygen Manual](http://www.doxygen.nl/manual/index.html)
@@ -118,6 +132,25 @@ switch(something) {
 }
 ```
 
+* Do not use magic numbers in your code. Magic numbers are constant numbers
+  which are important but it isn't trivial to know what they mean.
+  These numbers must be defined in a macro or, if type is important, in a typed constant.
+
+```c
+// BAD
+//
+// What does 8 mean here? Is it an instruction length, some kind of word width?
+for (ut64 offset = paddr; offset + 8 <= end; offset += 8) {
+```
+
+```c
+// GOOD
+#define ARM64_PTR_WIDTH 8
+for (ut64 offset = paddr; offset + ARM64_PTR_WIDTH <= end; offset += ARM64_PTR_WIDTH) {
+...
+#undef ARM64_PTR_WIDTH
+```
+
 * Split long conditional expressions into small `static inline` functions to make them more readable:
 
 ```diff
@@ -199,11 +232,79 @@ rz_core_wrap.cxx:32103:61: error: assigning to 'RzDebugReasonType' from incompat
 
 * Add a single space after the `//` when writing inline comments:
 
+* Don't overuse macros!
+  Moving syntactically repetitive code patterns up to 3 lines into a macro is fine.
+  But anything that hides non-trivial semantics is not allowed.
+  It makes debugging really hard, hides code logic, and screws test coverage reports.
+
+  Examples:
+  ```c
+  // OK: If the member `ops` is very often accessed in the code,
+  // it is fine to simplify the syntax with a macro.
+  #define GET_OP_N(n) insn->details->ops[n]
+  ```
+
+  ```c
+  // OK: Repetitive but **simple** initialization patterns.
+  #define TOKEN(_type, _pat) \
+  	do { \
+  		RzAsmTokenPattern *pat = RZ_NEW0(RzAsmTokenPattern); \
+  		pat->type = RZ_ASM_TOKEN_##_type; \
+  		pat->pattern = rz_str_dup(_pat); \
+  		rz_pvector_push(pvec, pat); \
+  	} while (0)
+
+  // [...]
+  void set_tokens() {
+    RzVector *pvec = rz_pvector_new();
+  	TOKEN(RZ_ASM_TOKEN_REGISTER, "(ptr)");
+  	TOKEN(RZ_ASM_TOKEN_OPERATOR, "(\\[)|(\\])");
+  	TOKEN(RZ_ASM_TOKEN_SEPARATOR, "(\\s+)");
+  }
+  ```
+
+  ```c
+  // OK: Repetitive but **simple** function definitions implemented for each **type**.
+  // This case is rare!
+  //
+  // In C++ or other languages this would be done with templates or generics.
+  // C doesn't have this, so macros are fine in this case.
+  #define DEF_TEMPLATE_FCN(T) \
+  T template_like_function() { \
+    return (T) (sizeof(T) * sizeof(T)); \
+  }
+  DEF_TEMPLATE_FCN(ut8);
+  DEF_TEMPLATE_FCN(ut16);
+  DEF_TEMPLATE_FCN(ut32);
+  DEF_TEMPLATE_FCN(ut64);
+  ```
+
+  ```c
+  // NOT OK: This hides semantics.
+  // Implement the case in a static function instead and call it.
+  #define REPETITIVE_CASE(n) \
+    int i = some_fcn(n); \
+    i <<= 8; \
+    i &= 0x80000; \
+    ret = i * other_fcn(n); \
+    break;
+
+  // [...]
+  switch(x) {
+  case 1:
+    REPETITIVE_CASE(1)
+  case 2:
+    REPETITIVE_CASE(2)
+  case 3:
+    REPETITIVE_CASE(3)
+  }
+  ```
+
 ```c
 int sum = 0; // set sum to 0
 ```
 
-* If you want to iterate over values of your struct, implement `RzIterator *mystruct_as_iter()` and `RzIterator *mystruct_as_iter_mut()` for them.
+* If you want to iterate over values of your struct, implement `bool mystruct_as_iter(RzIterator *iterator)` and `bool mystruct_as_iter_mut(RzIterator *iterator)` for them.
   See `rz_iterator.h` for details about the iterator.
 
 * If you need bitmaps, do not shift and OR the bits manually on `ut32`. Use bit vectors from `rz_bitvector.h` instead.
@@ -374,32 +475,34 @@ compliance of the project and get the licenses/copyright of each file.
 In Rizin code, there are some conventions to help developers use pointers more safely, which are defined in `librz/include/rz_types.h`:
 
 ```c
-#define RZ_IN        /* do not use, implicit */
-#define RZ_OUT       /* parameter is written, not read */
-#define RZ_INOUT     /* parameter is read and written / return value is copy of RZ_INOUT parameter */
-#define RZ_OWN       /* pointer ownership is transferred */
-#define RZ_BORROW    /* pointer ownership is not transferred, it must not be freed by the receiver */
-#define RZ_NONNULL   /* pointer cannot be null */
-#define RZ_NULLABLE  /* pointer can be null */
-#define RZ_DEPRECATE /* should not be used in new code and should/will be removed in the future */
+#define RZ_IN           /* do not use, implicit */
+#define RZ_OUT          /* parameter is written, not read */
+#define RZ_INOUT        /* parameter is read and written / return value is copy of RZ_INOUT parameter */
+#define RZ_OWN          /* pointer ownership is transferred */
+#define RZ_BORROW       /* pointer ownership is not transferred, it must not be freed by the receiver */
+#define RZ_OWN_IF_VALID /* pointer ownership is transferred if parameter is valid, otherwise it is not transferred */
+#define RZ_NONNULL      /* pointer cannot be null */
+#define RZ_NULLABLE     /* pointer can be null */
+#define RZ_DEPRECATE    /* should not be used in new code and should/will be removed in the future */
 ```
 
 ### Usage of Modifiers
 
-Most of these modifiers are self-explanatory, and you can see brief explanations in the comments. However, `RZ_OWN` and `RZ_BORROW` can be a bit tricky for new developers.
+Most of these modifiers are self-explanatory, and you can see brief explanations in the comments. However, `RZ_OWN`, `RZ_BORROW` and `RZ_OWN_IF_VALID` can be a bit tricky for new developers.
 
-Sometimes it may not be immediately clear whether the object you are getting from a function shall be freed or not.
-Rizin uses `RZ_OWN` and `RZ_BORROW` to indicate pointer ownership,
-so you don't have to read complicated function definitions to know whether they should still free objects or not.
+Sometimes it may not be immediately clear whether the object you are getting from a function or passing to a function should be freed or not by the caller.
+Rizin uses `RZ_OWN`, `RZ_BORROW` and `RZ_OWN_IF_VALID` to indicate pointer ownership,
+so you don't have to read complicated function definitions to know whether the caller should still free objects or not.
 
-You can use the two modifiers in two places, and their explanations are as follows:
+You can use the 3 modifiers in 2 places, and their explanations are as follows:
 
 - **Before the return type of a function**:
   - `RZ_OWN`: The ownership of the returned object is transferred to the caller. The caller *owns* the object, so it must free it (or ensure that something else frees it).
   - `RZ_BORROW`: The ownership of the returned object is not transferred. The caller can use the object, but it does not own it, so it should not free it.
 - **Before the parameter of a function**:
-  - `RZ_OWN`: The ownership of the passed argument is transferred to the callee. The callee now owns the object and it is its duty to free it (or ensure that something else frees it). In any case, the caller should not care anymore about freeing that passed object.
+  - `RZ_OWN`: The ownership of the passed argument is transferred to the callee. The callee now owns the passed object and it is its duty to free it (or ensure that something else frees it). In any case, the caller should not care anymore about freeing that passed object.
   - `RZ_BORROW`: The ownership of the passed argument is *not* transferred to the callee, which can use it but it should not free it. After calling this function, the caller still owns the passed object and it should ensure that at some point it is freed.
+  - `RZ_OWN_IF_VALID`: If the passed argument is valid as determined by the callee, the same semantics as `RZ_OWN` apply (callee owns the passed object). Otherwise, the same semantics as `RZ_BORROW` apply (callee returns ownership of passed object to caller).
 
 ### Guidelines for Functions
 

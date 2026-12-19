@@ -102,6 +102,1250 @@ ar rsp=0x41000
 aezsu 0x001007ba
 psi @ obj.seckrit
 EOF
-EXPECT=Hello from RzIL!
+EXPECT=<<EOF
+Hello from RzIL!
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=x86 SSE2 scalar floating-point IL
+FILE=malloc://0x100
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e analysis.arch=x86
+e analysis.bits=64
+# IL generation for the instructions listed in the issue
+wx f2490f2accf2490f2ac0f20f5e442408f20f58c0
+ao 4~rzil
+# emulate the issue's sequence: r12=3, r8=20, [rsp+8]=2.0
+# -> xmm1=3.0, xmm0=((20.0)/2.0 + itself)=20.0
+s 0
+aezi
+ar r12=3
+ar r8=20
+ar rsp=0x40
+wv8 0x4000000000000000 @ 0x48
+aezsu 0x14
+ar xmm1
+ar xmm0
+# mulss: 3.0f * 2.0f = 6.0f
+wx f30f59c1 @ 0
+s 0
+aezi
+ar xmm0=0x40400000
+ar xmm1=0x40000000
+aezs
+ar xmm0
+# subsd: 5.0 - 1.0 = 4.0
+wx f20f5cc1 @ 0
+s 0
+aezi
+ar xmm0=0x4014000000000000
+ar xmm1=0x3ff0000000000000
+aezs
+ar xmm0
+# cvttsd2si: trunc(3.9) = 3
+wx f2480f2cc0 @ 0
+s 0
+aezi
+ar xmm0=0x400f333333333333
+aezs
+ar rax
+# cvtsd2ss: double 1.5 -> single 1.5, upper bits of dest preserved
+wx f20f5ac1 @ 0
+s 0
+aezi
+ar xmm0=0x4018000000000000
+ar xmm1=0x3ff8000000000000
+aezs
+ar xmm0
+EOF
+EXPECT=<<EOF
+rzil: (set xmm1 (| (<< (>> (var xmm1) (bv 8 0x40) false) (bv 8 0x40) false) (cast 128 false (fbits (fcast_sfloat ieee754-bin64 rne (var r12))))))
+rzil: (set xmm0 (| (<< (>> (var xmm0) (bv 8 0x40) false) (bv 8 0x40) false) (cast 128 false (fbits (fcast_sfloat ieee754-bin64 rne (var r8))))))
+rzil: (set xmm0 (| (<< (>> (var xmm0) (bv 8 0x40) false) (bv 8 0x40) false) (cast 128 false (fbits (/. rne (float 1 (cast 64 false (var xmm0)) ) (float 1 (loadw 0 64 (+ (var rsp) (bv 64 0x8))) ))))))
+rzil: (set xmm0 (| (<< (>> (var xmm0) (bv 8 0x40) false) (bv 8 0x40) false) (cast 128 false (fbits (+. rne (float 1 (cast 64 false (var xmm0)) ) (float 1 (cast 64 false (var xmm0)) ))))))
+xmm1 = 0x00000000000000004008000000000000
+xmm0 = 0x00000000000000004034000000000000
+xmm0 = 0x00000000000000000000000040c00000
+xmm0 = 0x00000000000000004010000000000000
+rax = 0x0000000000000003
+xmm0 = 0x0000000000000000401800003fc00000
+EOF
+RUN
+
+NAME=Missing casting of arguments and register write issue test
+FILE==
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+
+echo "\n====="
+wx 4883e1f0
+pi 1
+aoip
+
+echo "\n====="
+wx 4183c801
+pi 1
+aoip
+
+echo "\n====="
+wx 83d600
+pi 1
+aoip
+
+echo "\n====="
+wx 48835c2430ff
+pi 1
+aoip
+
+echo "\n====="
+wx 838db4000000
+pi 1
+aoip
+
+echo "\n====="
+wx 48834f1008
+pi 1
+aoip
+
+echo "\n====="
+wx 4883d803
+pi 1
+aoip
+
+echo "\n====="
+wx 834b100c
+pi 1
+aoip
+
+echo "\n====="
+wx 83ce10
+pi 1
+aoip
+
+echo "\n====="
+wx 4183ceff
+pi 1
+aoip
+
+EOF
+EXPECT=<<EOF
+
+=====
+and rcx, 0xfffffffffffffff0
+0x0
+(seq
+  (set and_
+    (&
+      (var rcx)
+      (bv 64 0xfffffffffffffff0)))
+  (set rcx
+    (var and_))
+  (set of
+    false)
+  (set cf
+    false)
+  (set _result
+    (var and_))
+  (set pf
+    (!
+      (lsb
+        (let _val
+          (cast 8
+            false
+            (var _result))
+          (let _c4
+            (^
+              (var _val)
+              (>>
+                (var _val)
+                (bv 8 0x4)
+                false))
+            (let _c2
+              (^
+                (var _c4)
+                (>>
+                  (var _c4)
+                  (bv 8 0x2)
+                  false))
+              (^
+                (var _c2)
+                (>>
+                  (var _c2)
+                  (bv 8 0x1)
+                  false))))))))
+  (set zf
+    (is_zero
+      (var _result)))
+  (set sf
+    (msb
+      (var _result))))
+
+=====
+or r8d, 0x01
+0x0
+(seq
+  (set _or
+    (|
+      (cast 32
+        false
+        (var r8))
+      (cast 32
+        false
+        (bv 8 0x1))))
+  (set r8
+    (cast 64
+      false
+      (var _or)))
+  (set of
+    false)
+  (set cf
+    false)
+  (set _result
+    (var _or))
+  (set pf
+    (!
+      (lsb
+        (let _val
+          (cast 8
+            false
+            (var _result))
+          (let _c4
+            (^
+              (var _val)
+              (>>
+                (var _val)
+                (bv 8 0x4)
+                false))
+            (let _c2
+              (^
+                (var _c4)
+                (>>
+                  (var _c4)
+                  (bv 8 0x2)
+                  false))
+              (^
+                (var _c2)
+                (>>
+                  (var _c2)
+                  (bv 8 0x1)
+                  false))))))))
+  (set zf
+    (is_zero
+      (var _result)))
+  (set sf
+    (msb
+      (var _result))))
+
+=====
+adc esi, 0x00
+0x0
+(seq
+  (set _op1
+    (cast 32
+      false
+      (var rsi)))
+  (set _op2
+    (cast 32
+      false
+      (bv 8 0x0)))
+  (set sum
+    (+
+      (+
+        (var _op1)
+        (var _op2))
+      (ite
+        (var cf)
+        (bv 32 0x1)
+        (bv 32 0x0))))
+  (set rsi
+    (cast 64
+      false
+      (var sum)))
+  (set _result
+    (var sum))
+  (set pf
+    (!
+      (lsb
+        (let _val
+          (cast 8
+            false
+            (var _result))
+          (let _c4
+            (^
+              (var _val)
+              (>>
+                (var _val)
+                (bv 8 0x4)
+                false))
+            (let _c2
+              (^
+                (var _c4)
+                (>>
+                  (var _c4)
+                  (bv 8 0x2)
+                  false))
+              (^
+                (var _c2)
+                (>>
+                  (var _c2)
+                  (bv 8 0x1)
+                  false))))))))
+  (set zf
+    (is_zero
+      (var _result)))
+  (set sf
+    (msb
+      (var _result)))
+  (set _result
+    (var sum))
+  (set _x
+    (var _op1))
+  (set _y
+    (var _op2))
+  (set cf
+    (||
+      (||
+        (&&
+          (msb
+            (var _x))
+          (msb
+            (var _y)))
+        (&&
+          (!
+            (msb
+              (var _result)))
+          (msb
+            (var _y))))
+      (&&
+        (msb
+          (var _x))
+        (!
+          (msb
+            (var _result))))))
+  (set of
+    (||
+      (&&
+        (&&
+          (!
+            (msb
+              (var _result)))
+          (msb
+            (var _x)))
+        (msb
+          (var _y)))
+      (&&
+        (&&
+          (msb
+            (var _result))
+          (!
+            (msb
+              (var _x))))
+        (!
+          (msb
+            (var _y))))))
+  (set af
+    (||
+      (||
+        (&&
+          (msb
+            (cast 4
+              false
+              (var _x)))
+          (msb
+            (cast 4
+              false
+              (var _y))))
+        (&&
+          (!
+            (msb
+              (cast 4
+                false
+                (var _result))))
+          (msb
+            (cast 4
+              false
+              (var _y)))))
+      (&&
+        (msb
+          (cast 4
+            false
+            (var _x)))
+        (!
+          (msb
+            (cast 4
+              false
+              (var _result))))))))
+
+=====
+sbb qword [rsp+0x30], 0xffffffffffffffff
+0x0
+(seq
+  (set _op1
+    (loadw 0 64
+      (+
+        (var rsp)
+        (bv 64 0x30))))
+  (set _op2
+    (cast 64
+      false
+      (bv 8 0xff)))
+  (set _diff
+    (-
+      (-
+        (var _op1)
+        (var _op2))
+      (ite
+        (var cf)
+        (bv 64 0x1)
+        (bv 64 0x0))))
+  (storew 0
+    (+
+      (var rsp)
+      (bv 64 0x30))
+    (var _diff))
+  (set _result
+    (var _diff))
+  (set pf
+    (!
+      (lsb
+        (let _val
+          (cast 8
+            false
+            (var _result))
+          (let _c4
+            (^
+              (var _val)
+              (>>
+                (var _val)
+                (bv 8 0x4)
+                false))
+            (let _c2
+              (^
+                (var _c4)
+                (>>
+                  (var _c4)
+                  (bv 8 0x2)
+                  false))
+              (^
+                (var _c2)
+                (>>
+                  (var _c2)
+                  (bv 8 0x1)
+                  false))))))))
+  (set zf
+    (is_zero
+      (var _result)))
+  (set sf
+    (msb
+      (var _result)))
+  (set _result
+    (var _diff))
+  (set _x
+    (var _op1))
+  (set _y
+    (var _op2))
+  (set cf
+    (||
+      (||
+        (&&
+          (!
+            (msb
+              (var _x)))
+          (msb
+            (var _y)))
+        (&&
+          (msb
+            (var _y))
+          (msb
+            (var _result))))
+      (&&
+        (msb
+          (var _result))
+        (!
+          (msb
+            (var _x))))))
+  (set of
+    (||
+      (&&
+        (&&
+          (!
+            (msb
+              (var _result)))
+          (msb
+            (var _x)))
+        (!
+          (msb
+            (var _y))))
+      (&&
+        (&&
+          (msb
+            (var _result))
+          (!
+            (msb
+              (var _x))))
+        (msb
+          (var _y)))))
+  (set af
+    (||
+      (||
+        (&&
+          (!
+            (msb
+              (cast 4
+                false
+                (var _x))))
+          (msb
+            (cast 4
+              false
+              (var _y))))
+        (&&
+          (msb
+            (cast 4
+              false
+              (var _y)))
+          (msb
+            (cast 4
+              false
+              (var _result)))))
+      (&&
+        (msb
+          (cast 4
+            false
+            (var _result)))
+        (!
+          (msb
+            (cast 4
+              false
+              (var _x))))))))
+
+=====
+or dword [rbp+0xb4], 0x00
+0x0
+(seq
+  (set _or
+    (|
+      (loadw 0 32
+        (+
+          (var rbp)
+          (bv 64 0xb4)))
+      (cast 32
+        false
+        (bv 8 0x0))))
+  (storew 0
+    (+
+      (var rbp)
+      (bv 64 0xb4))
+    (var _or))
+  (set of
+    false)
+  (set cf
+    false)
+  (set _result
+    (var _or))
+  (set pf
+    (!
+      (lsb
+        (let _val
+          (cast 8
+            false
+            (var _result))
+          (let _c4
+            (^
+              (var _val)
+              (>>
+                (var _val)
+                (bv 8 0x4)
+                false))
+            (let _c2
+              (^
+                (var _c4)
+                (>>
+                  (var _c4)
+                  (bv 8 0x2)
+                  false))
+              (^
+                (var _c2)
+                (>>
+                  (var _c2)
+                  (bv 8 0x1)
+                  false))))))))
+  (set zf
+    (is_zero
+      (var _result)))
+  (set sf
+    (msb
+      (var _result))))
+
+=====
+or qword [rdi+0x10], 0x08
+0x0
+(seq
+  (set _or
+    (|
+      (loadw 0 64
+        (+
+          (var rdi)
+          (bv 64 0x10)))
+      (cast 64
+        false
+        (bv 8 0x8))))
+  (storew 0
+    (+
+      (var rdi)
+      (bv 64 0x10))
+    (var _or))
+  (set of
+    false)
+  (set cf
+    false)
+  (set _result
+    (var _or))
+  (set pf
+    (!
+      (lsb
+        (let _val
+          (cast 8
+            false
+            (var _result))
+          (let _c4
+            (^
+              (var _val)
+              (>>
+                (var _val)
+                (bv 8 0x4)
+                false))
+            (let _c2
+              (^
+                (var _c4)
+                (>>
+                  (var _c4)
+                  (bv 8 0x2)
+                  false))
+              (^
+                (var _c2)
+                (>>
+                  (var _c2)
+                  (bv 8 0x1)
+                  false))))))))
+  (set zf
+    (is_zero
+      (var _result)))
+  (set sf
+    (msb
+      (var _result))))
+
+=====
+sbb rax, 0x03
+0x0
+(seq
+  (set _op1
+    (var rax))
+  (set _op2
+    (cast 64
+      false
+      (bv 8 0x3)))
+  (set _diff
+    (-
+      (-
+        (var _op1)
+        (var _op2))
+      (ite
+        (var cf)
+        (bv 64 0x1)
+        (bv 64 0x0))))
+  (set rax
+    (var _diff))
+  (set _result
+    (var _diff))
+  (set pf
+    (!
+      (lsb
+        (let _val
+          (cast 8
+            false
+            (var _result))
+          (let _c4
+            (^
+              (var _val)
+              (>>
+                (var _val)
+                (bv 8 0x4)
+                false))
+            (let _c2
+              (^
+                (var _c4)
+                (>>
+                  (var _c4)
+                  (bv 8 0x2)
+                  false))
+              (^
+                (var _c2)
+                (>>
+                  (var _c2)
+                  (bv 8 0x1)
+                  false))))))))
+  (set zf
+    (is_zero
+      (var _result)))
+  (set sf
+    (msb
+      (var _result)))
+  (set _result
+    (var _diff))
+  (set _x
+    (var _op1))
+  (set _y
+    (var _op2))
+  (set cf
+    (||
+      (||
+        (&&
+          (!
+            (msb
+              (var _x)))
+          (msb
+            (var _y)))
+        (&&
+          (msb
+            (var _y))
+          (msb
+            (var _result))))
+      (&&
+        (msb
+          (var _result))
+        (!
+          (msb
+            (var _x))))))
+  (set of
+    (||
+      (&&
+        (&&
+          (!
+            (msb
+              (var _result)))
+          (msb
+            (var _x)))
+        (!
+          (msb
+            (var _y))))
+      (&&
+        (&&
+          (msb
+            (var _result))
+          (!
+            (msb
+              (var _x))))
+        (msb
+          (var _y)))))
+  (set af
+    (||
+      (||
+        (&&
+          (!
+            (msb
+              (cast 4
+                false
+                (var _x))))
+          (msb
+            (cast 4
+              false
+              (var _y))))
+        (&&
+          (msb
+            (cast 4
+              false
+              (var _y)))
+          (msb
+            (cast 4
+              false
+              (var _result)))))
+      (&&
+        (msb
+          (cast 4
+            false
+            (var _result)))
+        (!
+          (msb
+            (cast 4
+              false
+              (var _x))))))))
+
+=====
+or dword [rbx+0x10], 0x0c
+0x0
+(seq
+  (set _or
+    (|
+      (loadw 0 32
+        (+
+          (var rbx)
+          (bv 64 0x10)))
+      (cast 32
+        false
+        (bv 8 0xc))))
+  (storew 0
+    (+
+      (var rbx)
+      (bv 64 0x10))
+    (var _or))
+  (set of
+    false)
+  (set cf
+    false)
+  (set _result
+    (var _or))
+  (set pf
+    (!
+      (lsb
+        (let _val
+          (cast 8
+            false
+            (var _result))
+          (let _c4
+            (^
+              (var _val)
+              (>>
+                (var _val)
+                (bv 8 0x4)
+                false))
+            (let _c2
+              (^
+                (var _c4)
+                (>>
+                  (var _c4)
+                  (bv 8 0x2)
+                  false))
+              (^
+                (var _c2)
+                (>>
+                  (var _c2)
+                  (bv 8 0x1)
+                  false))))))))
+  (set zf
+    (is_zero
+      (var _result)))
+  (set sf
+    (msb
+      (var _result))))
+
+=====
+or esi, 0x10
+0x0
+(seq
+  (set _or
+    (|
+      (cast 32
+        false
+        (var rsi))
+      (cast 32
+        false
+        (bv 8 0x10))))
+  (set rsi
+    (cast 64
+      false
+      (var _or)))
+  (set of
+    false)
+  (set cf
+    false)
+  (set _result
+    (var _or))
+  (set pf
+    (!
+      (lsb
+        (let _val
+          (cast 8
+            false
+            (var _result))
+          (let _c4
+            (^
+              (var _val)
+              (>>
+                (var _val)
+                (bv 8 0x4)
+                false))
+            (let _c2
+              (^
+                (var _c4)
+                (>>
+                  (var _c4)
+                  (bv 8 0x2)
+                  false))
+              (^
+                (var _c2)
+                (>>
+                  (var _c2)
+                  (bv 8 0x1)
+                  false))))))))
+  (set zf
+    (is_zero
+      (var _result)))
+  (set sf
+    (msb
+      (var _result))))
+
+=====
+or r14d, 0xffffffff
+0x0
+(seq
+  (set _or
+    (|
+      (cast 32
+        false
+        (var r14))
+      (cast 32
+        false
+        (bv 8 0xff))))
+  (set r14
+    (cast 64
+      false
+      (var _or)))
+  (set of
+    false)
+  (set cf
+    false)
+  (set _result
+    (var _or))
+  (set pf
+    (!
+      (lsb
+        (let _val
+          (cast 8
+            false
+            (var _result))
+          (let _c4
+            (^
+              (var _val)
+              (>>
+                (var _val)
+                (bv 8 0x4)
+                false))
+            (let _c2
+              (^
+                (var _c4)
+                (>>
+                  (var _c4)
+                  (bv 8 0x2)
+                  false))
+              (^
+                (var _c2)
+                (>>
+                  (var _c2)
+                  (bv 8 0x1)
+                  false))))))))
+  (set zf
+    (is_zero
+      (var _result)))
+  (set sf
+    (msb
+      (var _result))))
+EOF
+EXPECT_ERR=
+RUN
+
+NAME=x86 SSE and x87 float-to-integer indefinite and rounding edge cases
+FILE=malloc://0x100
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e analysis.arch=x86
+e analysis.bits=64
+# cvtss2si eax, xmm0: +Inf, -Inf, QNaN, SNaN, +0.0, -0.0, max_in_range, min_overflow, INT32_MIN, neg_overflow
+wx f30f2dc0 @ 0
+s 0; aezi; aezv xmm0 0x7f800000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0xff800000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x7fc00000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x7fa00000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x00000000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x80000000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x4effffff; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x4f000000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0xcf000000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0xcf000001; aezs; aezv rax
+# cvtss2si rax, xmm0: max_in_range, +2^63, -Inf, QNaN
+wx f3480f2dc0 @ 0
+s 0; aezi; aezv xmm0 0x5effffff; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x5f000000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0xff800000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x7fc00000; aezs; aezv rax
+# cvttss2si rax, xmm0: -3.9f, +Inf
+wx f3480f2cc0 @ 0
+s 0; aezi; aezv xmm0 0xc079999a; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x7f800000; aezs; aezv rax
+# cvtsd2si eax vs cvttsd2si eax on +2147483647.5, -2147483648.5, -2147483649.0
+wx f20f2dc0 @ 0
+s 0; aezi; aezv xmm0 0x41dfffffffe00000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0xc1e0000000100000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0xc1e0000000200000; aezs; aezv rax
+wx f20f2cc0 @ 0
+s 0; aezi; aezv xmm0 0x41dfffffffe00000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0xc1e0000000100000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0xc1e0000000200000; aezs; aezv rax
+# cvtsd2si rax, xmm0: +Inf, -Inf, QNaN, 2^63-1024, 2^63, -2^63
+wx f2480f2dc0 @ 0
+s 0; aezi; aezv xmm0 0x7ff0000000000000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0xfff0000000000000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x7ff8000000000000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x43dfffffffffffff; aezs; aezv rax
+s 0; aezi; aezv xmm0 0x43e0000000000000; aezs; aezv rax
+s 0; aezi; aezv xmm0 0xc3e0000000000000; aezs; aezv rax
+# fld tbyte [rsi]; fist word [rax] (db2e df10)
+wx db2edf10 @ 0
+wx 000000000000feff0d40 @ 0x80
+wx ffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 2 @ 0x40
+wx 00000000000000800e40 @ 0x80
+wx ffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 2 @ 0x40
+wx 00000000000000800ec0 @ 0x80
+wx ffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 2 @ 0x40
+wx 00000000000001800ec0 @ 0x80
+wx ffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 2 @ 0x40
+wx 0000000000000080ff7f @ 0x80
+wx ffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 2 @ 0x40
+wx 00000000000000c0ff7f @ 0x80
+wx ffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 2 @ 0x40
+# fld tbyte [rsi]; fistp qword [rax] (db2e df38)
+wx db2edf38 @ 0
+wx feffffffffffffff3d40 @ 0x80
+wx ffffffffffffffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 8 @ 0x40; aezv swd
+wx 00000000000000803e40 @ 0x80
+wx ffffffffffffffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 8 @ 0x40
+wx 00000000000000803ec0 @ 0x80
+wx ffffffffffffffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 8 @ 0x40
+wx 02000000000000803ec0 @ 0x80
+wx ffffffffffffffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 8 @ 0x40
+wx 0000000000000080ff7f @ 0x80
+wx ffffffffffffffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 8 @ 0x40
+wx 0000000000000090ff7f @ 0x80
+wx ffffffffffffffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 8 @ 0x40
+# fld tbyte [rsi]; fisttp dword [rax] (db2e db08): RTZ regardless of cwd, indefinite on Inf/NaN/overflow
+wx db2edb08 @ 0
+wx 00000000000000f000c0 @ 0x80
+wx ffffffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 4 @ 0x40
+wx 000000000000009000c0 @ 0x80
+wx ffffffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x077f; aezs 2; p8 4 @ 0x40
+wx 0000000000000080ff7f @ 0x80
+wx ffffffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 4 @ 0x40
+wx 00000000000000c0ff7f @ 0x80
+wx ffffffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 4 @ 0x40
+wx 00000000000000803e40 @ 0x80
+wx ffffffff @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 4 @ 0x40
+# fld tbyte [rsi]; frndint (db2e d9fc): -0.0, -0.25 (RNE), -2.25 (RTN), +Inf, -Inf, SNaN->QNaN, 2^70
+wx db2ed9fc @ 0
+wx 00000000000000000080 @ 0x80; s 0; aezi; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; aezv st0
+wx 0000000000000080fdbf @ 0x80; s 0; aezi; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; aezv st0
+wx 000000000000009000c0 @ 0x80; s 0; aezi; aezv rsi 0x80; aezv cwd 0x077f; aezs 2; aezv st0
+wx 0000000000000080ff7f @ 0x80; s 0; aezi; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; aezv st0
+wx 0000000000000080ffff @ 0x80; s 0; aezi; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; aezv st0
+wx 0000000000000090ff7f @ 0x80; s 0; aezi; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; aezv st0
+wx 00000000000000804540 @ 0x80; s 0; aezi; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; aezv st0
+# fld tbyte [rsi]; fbstp tbyte [rax] (db2e df30): in-range (-0.0/-0.4/+0.0/-(1e18-1)) and BCD indefinite
+wx db2edf30 @ 0
+wx 00000000000000ac04c0 @ 0x80
+wx aaaaaaaaaaaaaaaaaaaa @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 10 @ 0x40
+wx f0ff3f763a6b0bde3a40 @ 0x80
+wx aaaaaaaaaaaaaaaaaaaa @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 10 @ 0x40
+wx f0ff3f763a6b0bde3ac0 @ 0x80
+wx aaaaaaaaaaaaaaaaaaaa @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 10 @ 0x40
+wx 00000000000000000080 @ 0x80
+wx aaaaaaaaaaaaaaaaaaaa @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 10 @ 0x40
+wx cdccccccccccccccfdbf @ 0x80
+wx aaaaaaaaaaaaaaaaaaaa @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 10 @ 0x40
+wx 00000000000000000000 @ 0x80
+wx aaaaaaaaaaaaaaaaaaaa @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 10 @ 0x40
+wx 000040763a6b0bde3a40 @ 0x80
+wx aaaaaaaaaaaaaaaaaaaa @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 10 @ 0x40
+wx 0000000000000080ff7f @ 0x80
+wx aaaaaaaaaaaaaaaaaaaa @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 10 @ 0x40
+wx 00000000000000c0ff7f @ 0x80
+wx aaaaaaaaaaaaaaaaaaaa @ 0x40; s 0; aezi; aezv rax 0x40; aezv rsi 0x80; aezv cwd 0x037f; aezs 2; p8 10 @ 0x40
+EOF
+EXPECT=<<EOF
+xmm0 = 0x7f800000
+ rax: 0x0000000080000000
+xmm0 = 0xff800000
+ rax: 0x0000000080000000
+xmm0 = 0x7fc00000
+ rax: 0x0000000080000000
+xmm0 = 0x7fa00000
+ rax: 0x0000000080000000
+xmm0 = 0x0
+ rax: 0x0000000000000000
+xmm0 = 0x80000000
+ rax: 0x0000000000000000
+xmm0 = 0x4effffff
+ rax: 0x000000007fffff80
+xmm0 = 0x4f000000
+ rax: 0x0000000080000000
+xmm0 = 0xcf000000
+ rax: 0x0000000080000000
+xmm0 = 0xcf000001
+ rax: 0x0000000080000000
+xmm0 = 0x5effffff
+ rax: 0x7fffff8000000000
+xmm0 = 0x5f000000
+ rax: 0x8000000000000000
+xmm0 = 0xff800000
+ rax: 0x8000000000000000
+xmm0 = 0x7fc00000
+ rax: 0x8000000000000000
+xmm0 = 0xc079999a
+ rax: 0xfffffffffffffffd
+xmm0 = 0x7f800000
+ rax: 0x8000000000000000
+xmm0 = 0x41dfffffffe00000
+ rax: 0x0000000080000000
+xmm0 = 0xc1e0000000100000
+ rax: 0x0000000080000000
+xmm0 = 0xc1e0000000200000
+ rax: 0x0000000080000000
+xmm0 = 0x41dfffffffe00000
+ rax: 0x000000007fffffff
+xmm0 = 0xc1e0000000100000
+ rax: 0x0000000080000000
+xmm0 = 0xc1e0000000200000
+ rax: 0x0000000080000000
+xmm0 = 0x7ff0000000000000
+ rax: 0x8000000000000000
+xmm0 = 0xfff0000000000000
+ rax: 0x8000000000000000
+xmm0 = 0x7ff8000000000000
+ rax: 0x8000000000000000
+xmm0 = 0x43dfffffffffffff
+ rax: 0x7ffffffffffffc00
+xmm0 = 0x43e0000000000000
+ rax: 0x8000000000000000
+xmm0 = 0xc3e0000000000000
+ rax: 0x8000000000000000
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+ff7f
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+0080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+0080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+0080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+0080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+0080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+ffffffffffffff7f
+ swd: 0x1000
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+0000000000000080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+0000000000000080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+0000000000000080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+0000000000000080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+0000000000000080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+fdffffff
+rax = 0x40
+rsi = 0x80
+cwd = 0x77f
+feffffff
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+00000080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+00000080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+00000080
+rsi = 0x80
+cwd = 0x37f
+ st0: 0x80000000000000000000
+rsi = 0x80
+cwd = 0x37f
+ st0: 0x80000000000000000000
+rsi = 0x80
+cwd = 0x77f
+ st0: 0xc000c000000000000000
+rsi = 0x80
+cwd = 0x37f
+ st0: 0x7fff8000000000000000
+rsi = 0x80
+cwd = 0x37f
+ st0: 0xffff8000000000000000
+rsi = 0x80
+cwd = 0x37f
+ st0: 0x7fffd000000000000000
+rsi = 0x80
+cwd = 0x37f
+ st0: 0x40458000000000000000
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+43000000000000000080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+99999999999999999900
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+99999999999999999980
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+00000000000000000080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+00000000000000000080
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+00000000000000000000
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+00000000000000c0ffff
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+00000000000000c0ffff
+rax = 0x40
+rsi = 0x80
+cwd = 0x37f
+00000000000000c0ffff
+EOF
 EXPECT_ERR=
 RUN

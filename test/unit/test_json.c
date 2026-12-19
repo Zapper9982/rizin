@@ -5,6 +5,10 @@
 
 #include <rz_util/rz_json.h>
 #include <rz_util/rz_strbuf.h>
+#include <rz_util/rz_print.h>
+#include <float.h>
+#include <fenv.h>
+#include <locale.h>
 #include "minunit.h"
 
 typedef struct json_test_t {
@@ -236,7 +240,7 @@ static int check_expected_7(RzJson *j) {
 	mu_assert_eq(j->type, RZ_JSON_DOUBLE, "double type");
 	mu_assert("double value",
 		j->num.dbl_value < (-1.0e-2 + 1.0e-13) && j->num.dbl_value > (-1.0e-2 - 1.0e-13));
-	mu_assert_streq_free(rz_json_as_string(j, true), "-0.010000", "double as string");
+	mu_assert_streq_free(rz_json_as_string(j, true), "-0.01", "double as string");
 	return MU_PASSED;
 }
 
@@ -1001,9 +1005,9 @@ static int check_expected_57(RzJson *j) {
 
 static int check_expected_58(RzJson *j) {
 	char *json_str =
-		"{\"some-int\":195,\"array1\":[3,5.100000,-7,\"nine\",true,false,\"last\"],"
+		"{\"some-int\":195,\"array1\":[3,5.1,-7,\"nine\",true,false,\"last\"],"
 		"\"array2\":[\"/*\",\"*/\"],\"some-bool\":true,\"other-bool\":false,"
-		"\"some-dbl\":-0.000100,\"some-null\":null,\"hello\":\"world!\","
+		"\"some-dbl\":-0.0001,\"some-null\":null,\"hello\":\"world!\","
 		"\"str1\":\"//\",\"str2\":\"\\\\\","
 		"\"str3\":\"text /*text*/ text\",\"str4\":\"\\\\text\\\\\","
 		"\"str5\":\"\\\\?text\\\\?\",\"str\\t6\\\\\":\"text\\ntext\\ttext\","
@@ -1026,6 +1030,21 @@ static int check_expected_60(RzJson *j) {
 	mu_assert_streq(kv->str_value, "foo", "string value");
 	mu_assert_streq_free(rz_json_as_string(kv, true), "\"bla\":\"foo\"", "key-value as string");
 	mu_assert_streq_free(rz_json_as_string(kv, false), "foo", "value as string");
+	return MU_PASSED;
+}
+
+static int check_expected_61(RzJson *j) {
+	mu_assert_eq(j->type, RZ_JSON_ARRAY, "array type");
+	mu_assert_eq(j->children.count, 3, "array size");
+	const RzJson *child = j->children.first;
+	mu_assert_eq(child->type, RZ_JSON_DOUBLE, "double type");
+	mu_assert_true(child->num.dbl_value == DBL_MIN, "smallest normal value");
+	child = child->next;
+	mu_assert_eq(child->type, RZ_JSON_DOUBLE, "double type");
+	mu_assert_true(child->num.dbl_value == 4.9406564584124654e-324, "smallest subnormal value");
+	child = child->next;
+	mu_assert_eq(child->type, RZ_JSON_DOUBLE, "double type");
+	mu_assert_true(child->num.dbl_value == 0.0 && signbit(child->num.dbl_value), "underflow to -0.0");
 	return MU_PASSED;
 }
 
@@ -1277,6 +1296,12 @@ JsonTest tests[] = {
 	{ // 60
 		"{\n \"bla\": \"foo\"\n}\n",
 		check_expected_60 },
+	{ // 61
+		"[2.2250738585072014e-308, 4.94065645841247e-324, -1e-400]",
+		check_expected_61 },
+	{ // 62
+		"[1e400]",
+		NULL },
 };
 
 static int test_json(int test_number, char *input, int (*check)(RzJson *j)) {
@@ -1291,6 +1316,51 @@ static int test_json(int test_number, char *input, int (*check)(RzJson *j)) {
 		rz_json_free(json);
 	}
 	mu_end;
+}
+
+static int test_json_float_range() {
+	const char *values[] = {
+		"18446744073709551616.0", "-9223372036854775809.0",
+		"123456789012345678901234567890e-20"
+	};
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(values); i++) {
+		char *input = strdup(values[i]);
+		RzJson *json = rz_json_parse(input);
+		bool valid = json && json->type == RZ_JSON_DOUBLE &&
+			json->num.dbl_value == strtod(values[i], NULL);
+		rz_json_free(json);
+		free(input);
+		mu_assert(values[i], valid);
+	}
+	mu_end;
+}
+
+static int test_json_overflow_rounding() {
+#if defined(FE_TONEAREST) && defined(FE_DOWNWARD) && defined(FE_UPWARD) && defined(FE_TOWARDZERO)
+	const int modes[] = { FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO };
+	int saved = fegetround();
+	if (saved < 0) {
+		mu_ignore;
+	}
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(modes); i++) {
+		if (fesetround(modes[i])) {
+			continue;
+		}
+		char positive[] = "1e400";
+		char negative[] = "-1e400";
+		RzJson *a = rz_json_parse(positive);
+		RzJson *b = rz_json_parse(negative);
+		bool rejected = !a && !b;
+		rz_json_free(a);
+		rz_json_free(b);
+		int restored = fesetround(saved);
+		mu_assert_eq(restored, 0, "restore rounding mode");
+		mu_assert_true(rejected, "overflow must fail even when rounded to a finite value");
+	}
+	mu_end;
+#else
+	mu_ignore;
+#endif
 }
 
 static int test_json_eq() {
@@ -1324,6 +1394,295 @@ static int test_json_eq() {
 	mu_end;
 }
 
+static int test_json_eq_values() {
+	static const struct {
+		const char *a;
+		const char *b;
+		bool eq;
+	} cases[] = {
+		{ "{\"a\":1,\"b\":[1,{\"c\":2,\"d\":3}]}", "{\"b\":[1,{\"d\":3,\"c\":2}],\"a\":1}", true },
+		{ "[1,2]", "[2,1]", false },
+		{ "{\"a\":1}", "{\"b\":1}", false },
+		{ "{\"a\":1}", "{\"a\":1,\"b\":2}", false },
+		{ "{\"a\":1,\"a\":2}", "{\"a\":1,\"a\":2}", true },
+		{ "{\"b\":0,\"a\":1,\"a\":2}", "{\"a\":1,\"b\":0,\"a\":2}", true },
+		{ "{\"a\":1,\"b\":0,\"a\":2}", "{\"a\":1,\"a\":2,\"b\":0}", true },
+		{ "{\"b\":0,\"a\":1,\"a\":2}", "{\"a\":2,\"b\":0,\"a\":1}", false },
+		{ "{\"b\":0,\"a\":1,\"a\":1}", "{\"a\":1,\"b\":0,\"b\":0}", false },
+		{ "{\"a\":1,\"a\":2}", "{\"a\":2,\"a\":1}", false },
+		{ "{\"a\":1,\"a\":1}", "{\"a\":1,\"a\":2}", false },
+		{ "-1", "18446744073709551615", false },
+		{ "-1", "-1", true },
+		{ "0", "-0", true },
+		{ "1", "1.0", true },
+		{ "-1", "-1.0", true },
+		{ "1", "1.5", false },
+		{ "9007199254740993", "9007199254740992.0", false },
+		{ "9223372036854775808", "9223372036854775808.0", true },
+		{ "-9223372036854775808", "-9223372036854775808.0", true },
+		{ "-9223372036854775808", "-9223372036854777856.0", false },
+		{ "18446744073709549568", "18446744073709549568.0", true },
+		{ "18446744073709551615", "18446744073709551616.0", false },
+		{ "1e-10", "2e-10", false },
+		{ "1.0", "1.00000001", false },
+		{ "0.1", "0.10", true },
+		{ "0.0", "-0.0", true },
+		{ "true", "1", false },
+		{ "null", "0", false },
+		{ "\"1\"", "1", false },
+		{ "[]", "{}", false },
+	};
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(cases); i++) {
+		char msg[256];
+		snprintf(msg, sizeof(msg), "%s %s %s", cases[i].a, cases[i].eq ? "==" : "!=", cases[i].b);
+		mu_assert(msg, rz_json_string_eq(cases[i].a, cases[i].b) == cases[i].eq);
+		mu_assert(msg, rz_json_string_eq(cases[i].b, cases[i].a) == cases[i].eq);
+	}
+
+	// the keys of the values compared are not part of them
+	char text[] = "{\"x\":\"v\",\"y\":\"v\",\"z\":\"w\"}";
+	char value[] = "\"v\"";
+	RzJson *json = rz_json_parse(text);
+	RzJson *v = rz_json_parse(value);
+	mu_assert_notnull(json, "parse");
+	mu_assert_notnull(v, "parse");
+	mu_assert_true(rz_json_eq(rz_json_get(json, "x"), rz_json_get(json, "y")), "members of other keys");
+	mu_assert_true(rz_json_eq(rz_json_get(json, "x"), v), "member and value");
+	mu_assert_false(rz_json_eq(rz_json_get(json, "x"), rz_json_get(json, "z")), "other values");
+	rz_json_free(json);
+	rz_json_free(v);
+	mu_end;
+}
+
+static int test_json_string_eq_whole() {
+	mu_assert_false(rz_json_string_eq("1 2", "1"), "text after the value");
+	mu_assert_false(rz_json_string_eq("{}", "{} x"), "text after the value");
+	mu_assert_false(rz_json_string_eq("[1][2]", "[1]"), "second value");
+	mu_assert_false(rz_json_string_eq("1 /*", "1"), "unterminated comment after the value");
+	mu_assert_true(rz_json_string_eq(" 1 \n\t", "1"), "whitespace around the value");
+	mu_assert_true(rz_json_string_eq("1 // one\n", "/* one */ 1"), "comments around the value");
+	mu_end;
+}
+
+static int test_json_get_key() {
+	char text[] = "{\"ab\":1,\"a\":2,\"\":3,\"abc\":{\"ab\":4,\"a\":5}}";
+	RzJson *json = rz_json_parse(text);
+	mu_assert_notnull(json, "parse");
+	const RzJson *v = rz_json_get(json, "a");
+	mu_assert_notnull(v, "a");
+	mu_assert_eq(v->num.u_value, 2, "a, not ab");
+	v = rz_json_get(json, "ab");
+	mu_assert_notnull(v, "ab");
+	mu_assert_eq(v->num.u_value, 1, "ab");
+	v = rz_json_get(json, "");
+	mu_assert_notnull(v, "empty key");
+	mu_assert_eq(v->num.u_value, 3, "empty key, not the first one");
+	mu_assert_null(rz_json_get(json, "abcd"), "longer key");
+	mu_assert_null(rz_json_get(json, "b"), "missing key");
+	v = rz_json_get_path(json, ".abc.a");
+	mu_assert_notnull(v, ".abc.a");
+	mu_assert_eq(v->num.u_value, 5, ".abc.a, not .abc.ab");
+	mu_assert_null(rz_json_get_path(json, ".abc.b"), ".abc.b");
+	rz_json_free(json);
+	mu_end;
+}
+
+static int test_json_get_no_members() {
+	char text[] = "{\"i\":7,\"d\":1.5,\"s\":\"x\",\"b\":true,\"n\":null,\"o\":{\"k\":8},\"a\":[9]}";
+	RzJson *json = rz_json_parse(text);
+	mu_assert_notnull(json, "parse");
+	const char *keys[] = { "i", "d", "s", "b", "n" };
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(keys); i++) {
+		const RzJson *v = rz_json_get(json, keys[i]);
+		mu_assert_notnull(v, keys[i]);
+		mu_assert_null(rz_json_get(v, "k"), "member of a value without members");
+		mu_assert_null(rz_json_item(v, 0), "item of a value without items");
+	}
+	mu_assert_null(rz_json_get_path(json, ".i.k"), "path through an integer");
+	mu_assert_null(rz_json_get_path(json, ".d[0]"), "path through a double");
+	mu_assert_null(rz_json_get(rz_json_get(json, "a"), "k"), "member of an array");
+	const RzJson *v = rz_json_get_path(json, ".a[0]");
+	mu_assert_notnull(v, ".a[0]");
+	mu_assert_eq(v->num.u_value, 9, ".a[0]");
+	v = rz_json_get_path(json, ".o.k");
+	mu_assert_notnull(v, ".o.k");
+	mu_assert_eq(v->num.u_value, 8, ".o.k");
+	v = rz_json_get_path(json, ".o[0]");
+	mu_assert_notnull(v, ".o[0]");
+	mu_assert_eq(v->num.u_value, 8, "member of an object by its index");
+	mu_assert_true(rz_json_item(json, 1) == rz_json_get(json, "d"), "second object member");
+	mu_assert_null(rz_json_item(json, json->children.count), "past the last member");
+	rz_json_free(json);
+	mu_end;
+}
+
+static int test_json_as_string_int() {
+	const char *values[] = {
+		"18446744073709551615", "9223372036854775808", "9223372036854775807",
+		"0", "-1", "-9223372036854775808"
+	};
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(values); i++) {
+		char *text = rz_str_newf("{\"k\":%s}", values[i]);
+		RzJson *json = rz_json_parse(text);
+		mu_assert_notnull(json, values[i]);
+		const RzJson *v = rz_json_get(json, "k");
+		mu_assert_notnull(v, values[i]);
+		mu_assert_streq_free(rz_json_as_string(v, false), values[i], "integer as string");
+		char *expected = rz_str_newf("\"k\":%s", values[i]);
+		mu_assert_streq_free(rz_json_as_string(v, true), expected, "member as string");
+		free(expected);
+		rz_json_free(json);
+		free(text);
+	}
+	mu_end;
+}
+
+static int test_json_locale() {
+	// Exercise both comma and multibyte decimal points.
+	static const char *locales[] = { "de_DE.UTF-8", "ps_AF.UTF-8", "German_Germany.1252" };
+	char *got[RZ_ARRAY_SIZE(locales)] = { 0 };
+	bool tested[RZ_ARRAY_SIZE(locales)] = { 0 };
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(locales); i++) {
+		if (!setlocale(LC_NUMERIC, locales[i])) {
+			continue;
+		}
+		tested[i] = true;
+		char text[] = "{\"a\":[1.5,-2.5e-3,0.1,1e2],\"b\":0.5}";
+		RzJson *json = rz_json_parse(text);
+		got[i] = json ? rz_json_as_string(json, false) : NULL;
+		rz_json_free(json);
+	}
+	// Restore the locale before assertions can return from the test.
+	setlocale(LC_NUMERIC, "C");
+	bool any = false;
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(locales); i++) {
+		if (tested[i]) {
+			any = true;
+			mu_assert_streq_free(got[i], "{\"a\":[1.5,-0.0025,0.1,100.0],\"b\":0.5}", locales[i]);
+		}
+	}
+	if (!any) {
+		mu_ignore;
+	}
+	mu_end;
+}
+
+static int test_json_indent_long_colors_and_tab() {
+	// Color escape sequences and tabs longer than the 10 bytes the
+	// output buffer used to reserve per input character.
+	const char *palette[] = {
+		"\x1b[1;38;2;197;15;31m",
+		"\x1b[1;38;2;19;161;14m",
+		"\x1b[1;38;2;240;240;240m\x1b[48;2;18;18;18m",
+		"\x1b[1;38;2;193;156;0m\x1b[48;2;18;18;18m",
+		"\x1b[0m",
+		NULL
+	};
+	RzStrBuf *sb = rz_strbuf_new("[");
+	for (int i = 0; i < 64; i++) {
+		rz_strbuf_appendf(sb, "%s\"%.*s\"", i ? "," : "", i, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+	}
+	rz_strbuf_append(sb, "]");
+	char *in = rz_strbuf_drain(sb);
+	char *out = rz_print_json_indent(in, true, "  ", palette);
+	mu_assert_notnull(out, "colored output");
+	free(out);
+	out = rz_print_json_indent("[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]", false, "                                ", NULL);
+	mu_assert_notnull(out, "long tab output");
+	mu_assert_true(strstr(out, "1") != NULL, "value kept");
+	free(out);
+	free(in);
+	mu_end;
+}
+
+static int test_json_validate_stream(void) {
+	const char *valid_cases[] = {
+		"",
+		" \t\r\n ",
+		"{}",
+		"[]",
+		"null",
+		"true",
+		"false",
+		"0",
+		"-0",
+		"1234567890",
+		"-42.5e+10",
+		"1e-3",
+		"1E3",
+		"\"hello \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\u0041\"",
+		"\"\\uD83D\\uDE00\"",
+		"\"\\uD800\\uDC00\\uDBFF\\uDFFF\"",
+		"{\"a\":[1,true,false,null,{\"b\":\"c\"}],\"d\":2}",
+		"{\"a\":1}\n[2,3]\ntrue\nnull\n",
+		"{}[]\"s\"",
+		"1{}",
+	};
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(valid_cases); i++) {
+		mu_assert_true(rz_json_validate_stream(valid_cases[i]), valid_cases[i]);
+	}
+
+	const char *invalid_cases[] = {
+		"this is not json lol",
+		"{",
+		"}",
+		"[",
+		"]",
+		"{\"a\":1,}",
+		"{\"a\":}",
+		"{\"a\":1 \"b\":2}",
+		"[1,]",
+		"[1 2]",
+		"{a:1}",
+		"{\"a\" 1}",
+		"{\"unterminated\":1",
+		"{\"a\n\":1}",
+		"-",
+		"-a",
+		"01",
+		"-01",
+		"+1",
+		".5",
+		"1.",
+		"1e",
+		"1e+",
+		"1e-",
+		"\"unterminated",
+		"\"raw\nnewline\"",
+		"\"bad\\xescape\"",
+		"\"bad\\u123g\"",
+		"\"\\uD800\"",
+		"\"\\uD800x\"",
+		"\"\\uD800\\uZZZZ\"",
+		"\"\\uD800\\u0041\"",
+		"\"\\uDC00\"",
+		"\"\\uDFFF\"",
+		"// comment\n{}",
+		"/* comment */ {}",
+		"{} garbage",
+		"truefalse",
+		"123abc",
+		"null1",
+		"tru",
+		"fal",
+		"nul",
+	};
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(invalid_cases); i++) {
+		mu_assert_false(rz_json_validate_stream(invalid_cases[i]), invalid_cases[i]);
+	}
+
+	// Deep nesting beyond RZ_JSON_MAX_DEPTH must be rejected safely without stack overflow.
+	size_t depth = 1034;
+	char *deep = malloc(depth * 2 + 1);
+	mu_assert_notnull(deep, "alloc deep");
+	memset(deep, '[', depth);
+	memset(deep + depth, ']', depth);
+	deep[depth * 2] = '\0';
+	mu_assert_false(rz_json_validate_stream(deep), "excessive nesting rejected");
+	free(deep);
+	mu_end;
+}
+
 static int all_tests(void) {
 	size_t i;
 	for (i = 1; i < sizeof(tests) / sizeof(tests[0]); i++) {
@@ -1333,7 +1692,17 @@ static int all_tests(void) {
 		mu_run_test_named(test_json, testname, i, input, tests[i].check);
 		free(input);
 	}
+	mu_run_test(test_json_float_range);
+	mu_run_test(test_json_overflow_rounding);
 	mu_run_test(test_json_eq);
+	mu_run_test(test_json_eq_values);
+	mu_run_test(test_json_string_eq_whole);
+	mu_run_test(test_json_get_key);
+	mu_run_test(test_json_get_no_members);
+	mu_run_test(test_json_as_string_int);
+	mu_run_test(test_json_locale);
+	mu_run_test(test_json_indent_long_colors_and_tab);
+	mu_run_test(test_json_validate_stream);
 	return tests_passed != tests_run;
 }
 

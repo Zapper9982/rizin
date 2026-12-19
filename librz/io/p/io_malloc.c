@@ -34,7 +34,7 @@ static RzIODesc *__open(RzIO *io, const char *pathname, int rw, int mode) {
 			mal->size = rz_num_math(NULL, pathname + 9);
 			if (((int)mal->size) <= 0) {
 				free(mal);
-				eprintf("Cannot allocate (%s) 0 bytes\n", pathname + 9);
+				RZ_LOG_ERROR("Cannot allocate (%s) 0 bytes\n", pathname + 9);
 				return NULL;
 			}
 			mal->offset = 0;
@@ -43,10 +43,17 @@ static RzIODesc *__open(RzIO *io, const char *pathname, int rw, int mode) {
 		if (mal->buf) {
 			return rz_io_desc_new(io, &rz_io_plugin_malloc, pathname, RZ_PERM_RW | rw, mal);
 		}
-		eprintf("Cannot allocate (%s) %d byte(s)\n", pathname + 9, mal->size);
+		RZ_LOG_ERROR("Cannot allocate (%s) %u byte(s)\n", pathname, mal->size);
 		free(mal);
 	}
 	return NULL;
+}
+
+static ut8 *__get_buf(RzIODesc *desc, ut64 *size) {
+	rz_return_val_if_fail(desc && size, NULL);
+	const RzIOMalloc *mal = desc->data;
+	*size = mal->size;
+	return mal->buf;
 }
 
 RzIOPlugin rz_io_plugin_malloc = {
@@ -61,6 +68,7 @@ RzIOPlugin rz_io_plugin_malloc = {
 	.lseek = io_memory_lseek,
 	.write = io_memory_write,
 	.resize = io_memory_resize,
+	.get_buf = __get_buf
 };
 
 #ifndef RZ_PLUGIN_INCORE

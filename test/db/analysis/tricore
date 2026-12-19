@@ -1,22 +1,22 @@
 NAME=TriCore lea
-FILE=malloc://512
-CMDS=!rz-asm -a tricore -d d916606c
+TOOL=rz-asm
+ARGS=-a tricore -d d916606c
 EXPECT=<<EOF
 lea a6, [a1]#-0x3a60
 EOF
 RUN
 
 NAME=TriCore sub
-FILE=malloc://512
-CMDS=!rz-asm -a tricore -d 200a
+TOOL=rz-asm
+ARGS=-a tricore -d 200a
 EXPECT=<<EOF
 sub.a sp, #0xa
 EOF
 RUN
 
 NAME=TriCore multi
-FILE=malloc://512
-CMDS=!rz-asm -a tricore -d 0f0200007cb10880f8130200
+TOOL=rz-asm
+ARGS=-a tricore -d 0f0200007cb10880f8130200
 EXPECT=<<EOF
 sh d0, d2, d0
 jnz.a a11, #6
@@ -27,8 +27,8 @@ EOF
 RUN
 
 NAME=TriCore multi
-FILE=malloc://512
-CMDS=!rz-asm -a tricore -d 0f0200007cb10880f8130200
+TOOL=rz-asm
+ARGS=-a tricore -d 0f0200007cb10880f8130200
 EXPECT=<<EOF
 sh d0, d2, d0
 jnz.a a11, #6
@@ -40,16 +40,14 @@ RUN
 
 NAME=TriCore return_0.elf
 FILE=bins/tricore/return_0.elf
-CMDS=iI~arch
+CMDS=<<EOF
+iI~arch
+echo ---
+arp
+EOF
 EXPECT=<<EOF
 arch     tricore
-EOF
-RUN
-
-NAME=TriCore return_0.elf
-FILE=bins/tricore/return_0.elf
-CMDS=arp
-EXPECT=<<EOF
+---
 =PC	pc
 =SP	a10
 =A0	a0
@@ -479,8 +477,7 @@ EXPECT=<<EOF
 |           0x80080024      lea   a15, [a15]#-0x757c
 \           0x80080028      ji    a15
             ; CALL XREF from section..text @ +0xc
-/ fcn.800842f0(int32_t arg5);
-|           ; arg int32_t arg5 @ a4
+/ fcn.800842f0(int32_t arg5 @ a4);
 |           0x800842f0      mov.aa a14, sp
 |           0x800842f2      sub.a sp, #0x68
 |           0x800842f4      st.a  [a14]#-0x64, a4                      ; arg5
@@ -807,6 +804,11 @@ aga
 agc
 agr
 agf
+echo ---
+pdr
+pdR
+pdsf
+afi
 EOF
 EXPECT=<<EOF
 .-----------.
@@ -827,31 +829,27 @@ EXPECT=<<EOF
 .-----------.
 |  sym.fn1  |
 `-----------'
-                               .-------------------------------------------------------------------.
-                               |  0x800004ce                                                       |
-                               |   ; CALL XREF from main @ 0x80000642                              |
-                               | sym.fn1(size_t nbytes, int32_t arg5, int32_t arg6, int32_t arg7); |
-                               | ; arg size_t nbytes @ a0                                          |
-                               | ; arg int32_t arg5 @ a4                                           |
-                               | ; arg int32_t arg6 @ a5                                           |
-                               | ; arg int32_t arg7 @ a6                                           |
-                               | mov.aa a14, sp                                                    |
-                               | sub.a sp, #0x18                                                   |
-                               | st.w [a14]#-4, d4                                                 |
-                               | ; arg5                                                            |
-                               | st.a [a14]#-8, a4                                                 |
-                               | st.d [a14]#-0x10, e6                                              |
-                               | ; arg6                                                            |
-                               | st.a [a14]#-0x14, a5                                              |
-                               | ; arg7                                                            |
-                               | st.a [a14]#-0x18, a6                                              |
-                               | ld.w d15, [a14]#-0x14                                             |
-                               | jz d15, 0x800004f2                                                |
-                               `-------------------------------------------------------------------'
-                                       f t
-                                       | |
-                                       | '------------------------------------.
-                                       '----.                                 |
+                     .---------------------------------------------------------------------------------------.
+                     |  0x800004ce                                                                           |
+                     |   ; CALL XREF from main @ 0x80000642                                                  |
+                     | sym.fn1(size_t nbytes @ a0, int32_t arg5 @ a4, int32_t arg6 @ a5, int32_t arg7 @ a6); |
+                     | mov.aa a14, sp                                                                        |
+                     | sub.a sp, #0x18                                                                       |
+                     | st.w [a14]#-4, d4                                                                     |
+                     | ; arg5                                                                                |
+                     | st.a [a14]#-8, a4                                                                     |
+                     | st.d [a14]#-0x10, e6                                                                  |
+                     | ; arg6                                                                                |
+                     | st.a [a14]#-0x14, a5                                                                  |
+                     | ; arg7                                                                                |
+                     | st.a [a14]#-0x18, a6                                                                  |
+                     | ld.w d15, [a14]#-0x14                                                                 |
+                     | jz d15, 0x800004f2                                                                    |
+                     `---------------------------------------------------------------------------------------'
+                             f t
+                             | |
+                             | '----------------------------------------------.
+                             '--------------.                                 |
                                             |                                 |
                                         .-----------------------.             |
                                         |  0x800004ec           |             |
@@ -911,27 +909,9 @@ EXPECT=<<EOF
                                 | mov d2, d15                           |
                                 | ret                                   |
                                 `---------------------------------------'
-EOF
-RUN
-
-NAME=tricore analysis disassemble fcn
-FILE=bins/elf/float_ex1/float_ex1_tricore_gcc
-CMDS=<<EOF
-e asm.arch=tricore
-aaa
-s sym.fn1
-pdr
-pdR
-pdsf
-afi
-EOF
-EXPECT=<<EOF
+---
   ; CALL XREF from main @ 0x80000642
-/ sym.fn1(size_t nbytes, int32_t arg5, int32_t arg6, int32_t arg7);
-| ; arg size_t nbytes @ a0
-| ; arg int32_t arg5 @ a4
-| ; arg int32_t arg6 @ a5
-| ; arg int32_t arg7 @ a6
+/ sym.fn1(size_t nbytes @ a0, int32_t arg5 @ a4, int32_t arg6 @ a5, int32_t arg7 @ a6);
 | 0x800004ce      mov.aa a14, sp
 | 0x800004d0      sub.a sp, #0x18
 | 0x800004d2      st.w  [a14]#-4, d4
@@ -984,11 +964,7 @@ EXPECT=<<EOF
 \ 0x8000054e      ret
 
             ; CALL XREF from main @ 0x80000642
-/ sym.fn1(size_t nbytes, int32_t arg5, int32_t arg6, int32_t arg7);
-|           ; arg size_t nbytes @ a0
-|           ; arg int32_t arg5 @ a4
-|           ; arg int32_t arg6 @ a5
-|           ; arg int32_t arg7 @ a6
+/ sym.fn1(size_t nbytes @ a0, int32_t arg5 @ a4, int32_t arg6 @ a5, int32_t arg7 @ a6);
 |           0x800004ce      mov.aa a14, sp
 |           0x800004d0      sub.a sp, #0x18
 |           0x800004d2      st.w  [a14]#-4, d4

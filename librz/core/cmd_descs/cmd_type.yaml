@@ -29,6 +29,8 @@ commands:
     args: []
   - name: tc
     summary: List loaded types in C format
+    description: >-
+      C declarations use scr.color and the active console palette for syntax highlighting.
     subcommands:
       - name: tc
         cname: type_list_c
@@ -70,17 +72,40 @@ commands:
             summary: Remove all calling conventions
             args: []
   - name: td
-    cname: type_define
-    summary: Define type from C definition
-    args:
-      - name: type
-        type: RZ_CMD_ARG_TYPE_STRING
+    summary: Define types from a C definition or a pf format string
+    subcommands:
+      - name: td
+        cname: type_define
+        summary: Define type from C definition
+        args:
+          - name: type
+            type: RZ_CMD_ARG_TYPE_STRING
+      - name: tdf
+        cname: type_define_from_format
+        summary: Define a type from a pf format string or a saved pf.<name>
+        details:
+          - name: "Examples"
+            entries:
+              - text: "tdf"
+                arg_str: ' rgba "x1x1x1x1 r g b a"'
+                comment: "define struct rgba from an inline pf format"
+              - text: "tdf"
+                arg_str: " elf_header elf_header"
+                comment: "define a type from the saved pf.elf_header format"
+        args:
+          - name: name
+            type: RZ_CMD_ARG_TYPE_STRING
+          - name: format
+            type: RZ_CMD_ARG_TYPE_STRING
   - name: te
     summary: List loaded enums
     subcommands:
       - name: te
         cname: type_list_enum
         summary: List loaded enums / Show enum member
+        description: >
+          With an enum name, show its members and their values. Providing a value
+          restricts the output to the matching member.
         modes:
           - RZ_OUTPUT_MODE_STANDARD
           - RZ_OUTPUT_MODE_JSON
@@ -116,6 +141,10 @@ commands:
       - name: tef
         cname: type_enum_find
         summary: Find enum and member by the member value
+        type: RZ_CMD_DESC_TYPE_ARGV_STATE
+        modes:
+          - RZ_OUTPUT_MODE_STANDARD
+          - RZ_OUTPUT_MODE_JSON
         args:
           - name: value
             type: RZ_CMD_ARG_TYPE_STRING
@@ -202,6 +231,9 @@ commands:
       - name: tp
         cname: type_print
         summary: Print formatted type casted to the address or variable
+        modes:
+          - RZ_OUTPUT_MODE_STANDARD
+          - RZ_OUTPUT_MODE_JSON
         args:
           - name: type
             type: RZ_CMD_ARG_TYPE_ANY_TYPE
@@ -211,6 +243,9 @@ commands:
       - name: tpv
         cname: type_print_value
         summary: Print formatted type casted to the value
+        modes:
+          - RZ_OUTPUT_MODE_STANDARD
+          - RZ_OUTPUT_MODE_JSON
         args:
           - name: type
             type: RZ_CMD_ARG_TYPE_ANY_TYPE
@@ -220,11 +255,28 @@ commands:
       - name: tpx
         cname: type_print_hexstring
         summary: Print formatted type casted to the hexadecimal sequence
+        modes:
+          - RZ_OUTPUT_MODE_STANDARD
+          - RZ_OUTPUT_MODE_JSON
         args:
           - name: type
             type: RZ_CMD_ARG_TYPE_ANY_TYPE
           - name: hexpairs
             type: RZ_CMD_ARG_TYPE_STRING
+  - name: tr
+    cname: type_rename
+    summary: Rename a type and update every type and function type that references it
+    details:
+      - name: "Examples"
+        entries:
+          - text: "tr"
+            arg_str: " struct_a struct_b"
+            comment: "rename the type struct_a to struct_b, updating all its users"
+    args:
+      - name: old
+        type: RZ_CMD_ARG_TYPE_ANY_TYPE
+      - name: new
+        type: RZ_CMD_ARG_TYPE_STRING
   - name: ts
     summary: List loaded structures
     subcommands:
@@ -306,14 +358,29 @@ commands:
     subcommands:
       - name: tx
         cname: type_xrefs_list
+        type: RZ_CMD_DESC_TYPE_ARGV_STATE
         summary: List functions using the type
+        description: >
+          Without a type, list each function with its distinct variable and argument
+          types. With a type, list only matching functions. Return types are excluded.
+          JSON output additionally contains the address of the function.
+        modes:
+          - RZ_OUTPUT_MODE_STANDARD
+          - RZ_OUTPUT_MODE_JSON
         args:
           - name: type
             type: RZ_CMD_ARG_TYPE_ANY_TYPE
             optional: true
       - name: txf
         cname: type_xrefs_function
+        type: RZ_CMD_DESC_TYPE_ARGV_STATE
         summary: List all types used in the function
+        description: >
+          List distinct variable and argument types at the function's entry address,
+          excluding its return type.
+        modes:
+          - RZ_OUTPUT_MODE_STANDARD
+          - RZ_OUTPUT_MODE_JSON
         args:
           - name: address
             type: RZ_CMD_ARG_TYPE_STRING
@@ -324,5 +391,56 @@ commands:
         args: []
       - name: txl
         cname: type_xrefs_list_all
+        type: RZ_CMD_DESC_TYPE_ARGV_STATE
         summary: List all types used by any function
+        description: >
+          List sorted, distinct type identifiers from function variables and arguments.
+          Pointer and array types contribute their underlying identifiers.
+        modes:
+          - RZ_OUTPUT_MODE_STANDARD
+          - RZ_OUTPUT_MODE_JSON
         args: []
+  - name: tk
+    summary: Manage the typeclasses of types
+    description: >
+      Typeclasses classify atomic types by the general kind of value they hold,
+      independently of their concrete name or size, so the analysis can pick a
+      suitable type generically (for example any signed integer). The available
+      typeclasses are Num (any number), Integral (any integer), Floating (any
+      floating point number), Address (integer types used to work with
+      pointers), Signed Integral and Unsigned Integral (the signed and unsigned
+      subclasses of Integral) and None (the most generic one, used when no
+      specific typeclass applies).
+    subcommands:
+      - name: tk
+        cname: type_typeclass
+        summary: Show the typeclass of the given type
+        args:
+          - name: type
+            type: RZ_CMD_ARG_TYPE_ANY_TYPE
+      - name: tkl
+        cname: type_typeclass_list
+        summary: List all typeclasses, or the types belonging to each of them
+        modes:
+          - RZ_OUTPUT_MODE_STANDARD
+          - RZ_OUTPUT_MODE_LONG
+          - RZ_OUTPUT_MODE_TABLE
+          - RZ_OUTPUT_MODE_JSON
+        args: []
+      - name: tks
+        cname: type_typeclass_set
+        summary: Set the typeclass of a type
+        args:
+          - name: type
+            type: RZ_CMD_ARG_TYPE_ANY_TYPE
+          - name: typeclass
+            type: RZ_CMD_ARG_TYPE_STRING
+        details:
+          - name: Examples
+            entries:
+              - text: "tks"
+                arg_str: " int Floating"
+                comment: "treat the int type as the Floating typeclass"
+              - text: "tks"
+                arg_str: ' int "Signed Integral"'
+                comment: "set a typeclass whose name contains a space (quote it)"

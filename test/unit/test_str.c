@@ -40,6 +40,48 @@ bool test_rz_str_replace(void) {
 	str = rz_str_replace(strdup("hello horld"), "h", "hello", 0);
 	mu_assert_streq(str, "helloello horld", "error, replace char multi failed");
 	free(str);
+
+	// an empty key must not loop forever
+	str = rz_str_replace(strdup("hello"), "", "replacement", 1);
+	mu_assert_streq(str, "hello", "empty key, global");
+	free(str);
+	str = rz_str_replace(strdup(""), "", "replacement", 1);
+	mu_assert_streq(str, "", "empty key, empty string");
+	free(str);
+	str = rz_str_replace_icase(strdup("hello"), "", "", 1, false);
+	mu_assert_streq(str, "hello", "empty key and value, icase");
+	free(str);
+	str = rz_str_replace_icase(strdup("hello"), "", "x", 1, false);
+	mu_assert_streq(str, "hello", "empty key, icase");
+	free(str);
+	mu_end;
+}
+
+bool test_rz_str_replace_regex(void) {
+	char *str;
+
+	str = rz_str_replace_regex("attiny88.elf", "(attiny|atmega|atxmega)[[:alnum:]]*", "avrdev", false, false);
+	mu_assert_streq(str, "avrdev.elf", "error, regex replace once failed");
+	free(str);
+
+	str = rz_str_replace_regex("atmega32 atxmega16 attiny88", "(attiny|atmega|atxmega)[[:alnum:]]*", "avr", true, false);
+	mu_assert_streq(str, "avr avr avr", "error, regex replace global failed");
+	free(str);
+
+	str = rz_str_replace_regex("AtMeGa88", "atmega[[:alnum:]]*", "avr", false, true);
+	mu_assert_streq(str, "avr", "error, regex replace icase failed");
+	free(str);
+
+	str = rz_str_replace_regex("nomatch", "atmega[[:alnum:]]*", "avr", true, false);
+	mu_assert_streq(str, "nomatch", "error, regex replace should keep string when no match");
+	free(str);
+
+	RzLogLevel old_level = rz_log_get_level();
+	rz_log_set_level(RZ_LOGLVL_FATAL);
+	str = rz_str_replace_regex("nomatch", "(", "avr", true, false);
+	rz_log_set_level(old_level);
+	mu_assert_null(str, "error, regex replace should return NULL on invalid regex pattern");
+
 	mu_end;
 }
 
@@ -380,6 +422,30 @@ bool test_rz_str_ansi_len(void) {
 			      "2");
 	mu_assert_eq(len, 10, "len(ascii + 4 byte utf-8 counted as 4 chars)");
 
+	mu_end;
+}
+
+bool test_rz_str_utf8_cols_truncated(void) {
+	// Valid fullwidth character: U+3000 IDEOGRAPHIC SPACE
+	mu_assert_eq(rz_str_utf8_codepoint("\xe3\x80\x80", 2), 0x3000, "3 byte codepoint");
+	mu_assert_eq(rz_str_utf8_codepoint("\xf0\xa0\x80\x80", 3), 0x20000, "4 byte codepoint");
+	mu_assert_eq(rz_str_utf8_cols("a\xe3\x80\x80"), 3, "fullwidth counted as 2 cols");
+	// Truncated sequences must not be decoded past the NUL terminator
+	mu_assert_eq(rz_str_utf8_codepoint("\xe3", 4), 0, "truncated 3 byte sequence");
+	mu_assert_eq(rz_str_utf8_codepoint("\xf0\xa0", 4), 0, "truncated 4 byte sequence");
+	// Heap strings sized exactly to their content (ASan catches over-reads)
+	char *s = rz_str_dup(".commen\xe3");
+	mu_assert_notnull(s, "dup");
+	mu_assert_eq(rz_str_utf8_cols(s), 8, "truncated 3 byte lead at end");
+	free(s);
+	s = rz_str_dup("mai\xf0");
+	mu_assert_notnull(s, "dup");
+	mu_assert_eq(rz_str_utf8_cols(s), 4, "truncated 4 byte lead at end");
+	free(s);
+	s = rz_str_dup("x\xf1\x80");
+	mu_assert_notnull(s, "dup");
+	mu_assert_eq(rz_str_utf8_cols(s), 2, "truncated 4 byte sequence at end");
+	free(s);
 	mu_end;
 }
 
@@ -1006,13 +1072,38 @@ bool test_rz_str_utf32_to_utf8(void) {
 	mu_end;
 }
 
+bool test_rz_str_casecmp_null(void) {
+	// NULL is a defined input: two NULLs are equal and a NULL sorts before any
+	// non-NULL pointer, which is what lets callers pass an optional string
+	// without guarding it
+	mu_assert_eq(rz_str_casecmp(NULL, NULL), 0, "NULL equals NULL");
+	mu_assert_true(rz_str_casecmp(NULL, "x") < 0, "NULL sorts before a string");
+	mu_assert_true(rz_str_casecmp("x", NULL) > 0, "a string sorts after NULL");
+	mu_assert_eq(rz_str_casecmp("AbC", "aBc"), 0, "case is ignored");
+	mu_assert_true(rz_str_casecmp("a", "b") < 0, "ordering is preserved");
+	mu_end;
+}
+
+bool test_rz_str_newlen_null(void) {
+	// An empty RzCons buffer is returned as NULL with length 0.
+	char *s = rz_str_newlen(NULL, 0);
+	mu_assert_streq_free(s, "", "NULL with len 0 gives an empty string");
+	mu_assert_null(rz_str_newlen(NULL, 4), "NULL with len > 0 fails");
+	s = rz_str_newlen("abcdef", 3);
+	mu_assert_streq_free(s, "abc", "truncated copy");
+	mu_end;
+}
+
 bool all_tests() {
+	mu_run_test(test_rz_str_newlen_null);
 	mu_run_test(test_rz_str_newf);
+	mu_run_test(test_rz_str_casecmp_null);
 	mu_run_test(test_rz_str_replace_char_once);
 	mu_run_test(test_rz_str_ncpy);
 	mu_run_test(test_rz_str_ncat);
 	mu_run_test(test_rz_str_replace_char);
 	mu_run_test(test_rz_str_replace);
+	mu_run_test(test_rz_str_replace_regex);
 	mu_run_test(test_rz_str_bits64);
 	mu_run_test(test_rz_str_rwx);
 	mu_run_test(test_rz_str_rwx_i);
@@ -1032,6 +1123,7 @@ bool all_tests() {
 	mu_run_test(test_rz_sub_str_rchr);
 	mu_run_test(test_rz_str_rchr);
 	mu_run_test(test_rz_str_ansi_len);
+	mu_run_test(test_rz_str_utf8_cols_truncated);
 	mu_run_test(test_rz_str_utf8_ansi_cols);
 	mu_run_test(test_rz_str_utf8_charsize);
 	mu_run_test(test_rz_str_utf8_charsize_prev);

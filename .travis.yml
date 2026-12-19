@@ -50,5 +50,8 @@ script:
   - |
     pip3 install -U --user tomli meson ninja
     pip3 install --user 'git+https://github.com/rizinorg/rz-pipe#egg=rzpipe&subdirectory=python'
-    pip3 install --user requests
+    pip3 install --user psutil requests
     $SHELL travis-script
+after_script:
+  # always cleanup
+  - rm -rf "${TRAVIS_BUILD_DIR}/install" build test/bins

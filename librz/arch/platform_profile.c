@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 
 #include <rz_platform.h>
-#include <string.h>
+#include <rz_util/rz_log.h>
 
 /**
  * \brief Frees an RzPlatformProfile type
@@ -105,7 +105,14 @@ static bool sdb_load_arch_profile(RzPlatformTarget *t, Sdb *sdb) {
 		return false;
 	}
 	void **iter;
-	RzPVector *items = sdb_get_items(sdb, false);
+	/*
+	 * Iterate the items in the sorted (by key) order, so that the name
+	 * resolved for the MMIO registers sharing the same address does not
+	 * depend on the SDB hash table layout, but only on the data itself.
+	 * Conflicting registers with the same address are reported to make
+	 * broken CPU profile data visible.
+	 */
+	RzPVector *items = sdb_get_items(sdb, true);
 	rz_pvector_foreach (items, iter) {
 		SdbKv *kv = *iter;
 		if (!strcmp(sdbkv_key(kv), "PC")) {
@@ -132,14 +139,26 @@ static bool sdb_load_arch_profile(RzPlatformTarget *t, Sdb *sdb) {
 			char *argument_key = rz_str_newf("%s.address", io_name);
 			ut64 io_address = sdb_num_get(sdb, argument_key);
 			free(argument_key);
-			ht_up_insert(c->registers_mmio, io_address, (char *)io_name);
+			if (!ht_up_insert(c->registers_mmio, io_address, (char *)io_name)) {
+				const char *existing = ht_up_find(c->registers_mmio, io_address, NULL);
+				if (existing && strcmp(existing, io_name)) {
+					RZ_LOG_WARN("arch: MMIO registers \"%s\" and \"%s\" in the CPU profile share the same address 0x%" PFMT64x "\n",
+						existing, io_name, io_address);
+				}
+			}
 		}
 		if (!strcmp(sdbkv_value(kv), "ext_io")) {
 			const char *ext_io_name = sdbkv_key(kv);
 			char *argument_key = rz_str_newf("%s.address", ext_io_name);
 			ut64 ext_io_address = sdb_num_get(sdb, argument_key);
 			free(argument_key);
-			ht_up_insert(c->registers_extended, ext_io_address, (char *)ext_io_name);
+			if (!ht_up_insert(c->registers_extended, ext_io_address, (char *)ext_io_name)) {
+				const char *existing = ht_up_find(c->registers_extended, ext_io_address, NULL);
+				if (existing && strcmp(existing, ext_io_name)) {
+					RZ_LOG_WARN("arch: extended registers \"%s\" and \"%s\" in the CPU profile share the same address 0x%" PFMT64x "\n",
+						existing, ext_io_name, ext_io_address);
+				}
+			}
 		}
 	}
 	rz_pvector_free(items);
@@ -170,43 +189,6 @@ RZ_API bool rz_platform_load_profile_sdb(RZ_NONNULL RzPlatformTarget *t, RZ_NONN
 	return sdb_load_arch_profile_by_path(t, path);
 }
 
-static bool is_cpu_valid(const char *cpu_dir, const char *cpu) {
-	RzList *files = rz_sys_dir(cpu_dir);
-	if (!files) {
-		return false;
-	}
-	RzListIter *it;
-	char *filename = NULL;
-	char *arch_cpu = NULL;
-
-	rz_list_foreach (files, it, filename) {
-		char *cpu_name = NULL;
-		if (!strcmp(filename, "..") || !strcmp(filename, "..")) {
-			continue;
-		}
-		arch_cpu = rz_str_ndup(filename, strlen(filename) - 4);
-		if (!arch_cpu) {
-			continue;
-		}
-		cpu_name = strchr(arch_cpu, '-');
-		if (!cpu_name) {
-			free(arch_cpu);
-			continue;
-		}
-		cpu_name[0] = '\0';
-		if (!strcmp(cpu_name + 1, cpu)) {
-			rz_list_free(files);
-			free(arch_cpu);
-			return true;
-		}
-
-		free(arch_cpu);
-	}
-
-	rz_list_free(files);
-	return false;
-}
-
 /**
  * \brief Initializes RzPlatformProfile by loading the path to the SDB file
  * 		  of the CPU profile
@@ -223,17 +205,23 @@ RZ_API bool rz_platform_profiles_init(RZ_NULLABLE RzPlatformTarget *t, RZ_NULLAB
 	if (!cpu_reload_needed(t, cpu, arch)) {
 		return false;
 	}
+
+	if (cpu && RZ_STR_EQ(cpu, "avr")) {
+		cpu = "ATmega8";
+	}
+
+	if (t->arch && RZ_STR_EQ(t->arch, arch) &&
+		t->cpu && RZ_STR_EQ(t->cpu, cpu)) {
+		// already loaded.
+		return true;
+	}
+
 	char buf[50];
 	char *path = rz_file_path_join(cpus_dir, rz_strf(buf, "%s-%s.sdb", arch, cpu));
 	if (!path) {
 		return false;
 	}
-	if (!is_cpu_valid(cpus_dir, cpu)) {
-		if (!strcmp(arch, "avr")) {
-			free(path);
-			path = rz_file_path_join(cpus_dir, "avr-ATmega8.sdb");
-		}
-	}
+
 	free(t->cpu);
 	free(t->arch);
 	t->cpu = rz_str_dup(cpu);

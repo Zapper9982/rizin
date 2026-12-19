@@ -265,7 +265,8 @@ RZ_API RZ_OWN RzX509Certificate *rz_x509_certificate_parse(RZ_NULLABLE RzASN1Obj
 	x509_tbscertificate_parse(&cert->tbsCertificate, object->list.objects[0]);
 
 	if (!rz_x509_algorithmidentifier_parse(&cert->algorithmIdentifier, object->list.objects[1])) {
-		RZ_FREE(cert);
+		rz_x509_certificate_free(cert);
+		cert = NULL;
 	}
 fail:
 	rz_asn1_object_free(object);
@@ -338,7 +339,7 @@ RZ_API RZ_OWN RzX509CertificateRevocationList *rz_x509_crl_parse(RZ_NULLABLE RzA
 	if (object->list.length > 4 && object->list.objects[4]) {
 		crl->revokedCertificates = calloc(object->list.objects[4]->list.length, sizeof(RzX509CRLEntry *));
 		if (!crl->revokedCertificates) {
-			free(crl);
+			rz_x509_crl_free(crl);
 			return NULL;
 		}
 		crl->length = object->list.objects[4]->list.length;
@@ -497,7 +498,9 @@ RZ_IPI void rz_x509_algorithmidentifier_to_structure(RZ_NONNULL RzStructuredData
 	if (object) {
 		RzStructuredData *params = rz_asn1_to_structure(object, true);
 		rz_asn1_object_free(object);
-		rz_structured_data_map_add(parent, "parameters", params);
+		if (params) {
+			rz_structured_data_map_add(parent, "parameters", params);
+		}
 		return;
 	}
 
@@ -508,8 +511,10 @@ RZ_IPI void rz_x509_algorithmidentifier_to_structure(RZ_NONNULL RzStructuredData
 		params = rz_asn1_stringify_bytes(ai->parameters->binary, ai->parameters->length);
 	}
 
-	rz_structured_data_map_add_string(parent, "parameters", params->string);
-	rz_asn1_string_free(params);
+	if (params) {
+		rz_structured_data_map_add_string(parent, "parameters", params->string);
+		rz_asn1_string_free(params);
+	}
 }
 
 /**
@@ -645,7 +650,9 @@ static void x509_extensions_to_structure(RzStructuredData *parent, RzX509Extensi
 			if (obj) {
 				RzStructuredData *sd = rz_asn1_to_structure(obj, true);
 				rz_asn1_object_free(obj);
-				rz_structured_data_map_add(extension, "extnValue", sd);
+				if (sd) {
+					rz_structured_data_map_add(extension, "extnValue", sd);
+				}
 				continue;
 			}
 		}

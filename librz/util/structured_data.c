@@ -21,8 +21,10 @@ typedef enum {
 	STRUCTURED_DATA_TYPE_HEXADECIMAL,
 	STRUCTURED_DATA_TYPE_SIGNED,
 	STRUCTURED_DATA_TYPE_DOUBLE,
+	STRUCTURED_DATA_TYPE_FLOAT,
 	STRUCTURED_DATA_TYPE_BOOL,
 	STRUCTURED_DATA_TYPE_STRING,
+	STRUCTURED_DATA_TYPE_NULL,
 } StructuredDataType;
 
 struct rz_structured_data_t {
@@ -31,6 +33,7 @@ struct rz_structured_data_t {
 		ut64 v_unsigned;
 		st64 v_signed;
 		double v_double;
+		float v_float;
 		bool v_bool;
 		char *v_string;
 		HtSP /*<RzStructuredData *>*/ *v_map;
@@ -123,6 +126,16 @@ static RzStructuredData *structured_data_new_double(double v_double) {
 	return sd;
 }
 
+static RzStructuredData *structured_data_new_float(float v_float) {
+	RzStructuredData *sd = RZ_NEW0(RzStructuredData);
+	if (!sd) {
+		return NULL;
+	}
+	sd->type = STRUCTURED_DATA_TYPE_FLOAT;
+	sd->v_float = v_float;
+	return sd;
+}
+
 static RzStructuredData *structured_data_new_bool(bool v_bool) {
 	RzStructuredData *sd = RZ_NEW0(RzStructuredData);
 	if (!sd) {
@@ -133,9 +146,10 @@ static RzStructuredData *structured_data_new_bool(bool v_bool) {
 	return sd;
 }
 
-static RzStructuredData *structured_data_new_string(char *v_string) {
+static RzStructuredData *structured_data_new_string(RZ_OWN char *v_string) {
 	RzStructuredData *sd = RZ_NEW0(RzStructuredData);
 	if (!sd) {
+		free(v_string);
 		return NULL;
 	}
 	sd->type = STRUCTURED_DATA_TYPE_STRING;
@@ -180,6 +194,67 @@ static bool structured_data_array_add(RZ_NONNULL RzStructuredData *parent, RZ_NO
 	}
 	rz_pvector_push(pvec, child);
 	return true;
+}
+
+static char *structured_data_hexdump_padded(const ut8 *buffer, const size_t length) {
+	size_t i = 0, j = 0;
+	char readable[20] = { 0 };
+	RzStrBuf sb = { 0 };
+	rz_strbuf_init(&sb);
+
+	for (i = 0, j = 0; i < length; i++, j++) {
+		const ut8 c = buffer[i];
+		if (i > 0 && (i % 16) == 0) {
+			rz_strbuf_appendf(&sb, "|%-16s|\n", readable);
+			memset(readable, 0, sizeof(readable));
+			j = 0;
+		}
+		rz_strbuf_appendf(&sb, "%02x ", c);
+		readable[j] = IS_PRINTABLE(c) ? c : '.';
+	}
+
+	while ((i % 16) != 0) {
+		rz_strbuf_append_n(&sb, "   ", 3);
+		i++;
+	}
+
+	rz_strbuf_appendf(&sb, "|%-16s|", readable);
+	return rz_strbuf_drain_nofree(&sb);
+}
+
+static char *structured_data_hex_colon_padded(const ut8 *buffer, size_t length) {
+	const char *hex = "0123456789abcdef";
+	const size_t size = 3 * length;
+	char *output = malloc(size);
+	if (!output) {
+		return NULL;
+	}
+
+	for (size_t i = 0, j = 0; i < length && j < size; i++, j += 3) {
+		const ut8 c = buffer[i];
+		output[j + 0] = hex[c >> 4];
+		output[j + 1] = hex[c & 0xf];
+		output[j + 2] = ':';
+	}
+
+	// always overwrite the last byte with null char.
+	output[size - 1] = '\0';
+	return output;
+}
+
+static char *structured_data_bytes_to_string(const ut8 *buffer, const size_t length, RzStructuredDataFormat fmt) {
+	if (length < 1) {
+		return strdup("");
+	}
+
+	switch (fmt) {
+	case RZ_STRUCTURED_DATA_FORMAT_COLON:
+		return structured_data_hex_colon_padded(buffer, length);
+	case RZ_STRUCTURED_DATA_FORMAT_HEXDUMP:
+		return structured_data_hexdump_padded(buffer, length);
+	default /* RZ_STRUCTURED_DATA_FORMAT_DEFAULT */:
+		return rz_hex_bin2strdup(buffer, length);
+	}
 }
 
 /**
@@ -303,6 +378,24 @@ RZ_API bool rz_structured_data_map_add_double(RZ_NONNULL RzStructuredData *paren
 }
 
 /**
+ * \brief      Add a float to a map without widening its serialization precision.
+ *
+ * JSON and YAML retain float precision, so 0.1f is serialized as 0.1.
+ *
+ * \param      parent  Where to add the child RzStructuredData
+ * \param[in]  key     The key to assign the child RzStructuredData
+ * \param      f       The value to assign to the child
+ *
+ * \return     On success returns true, otherwise false.
+ */
+RZ_API bool rz_structured_data_map_add_float(RZ_NONNULL RzStructuredData *parent, RZ_NONNULL const char *key, float f) {
+	rz_return_val_if_fail(parent && parent->type == STRUCTURED_DATA_TYPE_MAP && key, false);
+
+	RzStructuredData *child = structured_data_new_float(f);
+	return structured_data_map_add(parent, key, child);
+}
+
+/**
  * \brief      Adds boolean type child to a parent and assigns it a map key
  *
  * \param      parent  Where to add the child RzStructuredData
@@ -336,6 +429,69 @@ RZ_API bool rz_structured_data_map_add_string(RZ_NONNULL RzStructuredData *paren
 	}
 
 	RzStructuredData *child = structured_data_new_string(copy);
+	return structured_data_map_add(parent, key, child);
+}
+
+/**
+ * \brief      Adds a null terminated string type child (with a max size of n) to a parent and assigns it a map key
+ *
+ * \param      parent  Where to add the child RzStructuredData
+ * \param[in]  key     The key to assign the child RzStructuredData
+ * \param      s       The string value to assign to the child
+ * \param      s_len   The max size of the string value
+ *
+ * \return     On success returns true, otherwise false.
+ */
+RZ_API bool rz_structured_data_map_add_string_n(RZ_NONNULL RzStructuredData *parent, RZ_NONNULL const char *key, RZ_NONNULL const char *s, size_t s_len) {
+	rz_return_val_if_fail(parent && parent->type == STRUCTURED_DATA_TYPE_MAP && key && s, false);
+
+	char *copy = rz_str_ndup(s, s_len);
+	if (!copy) {
+		return false;
+	}
+
+	RzStructuredData *child = structured_data_new_string(copy);
+	return structured_data_map_add(parent, key, child);
+}
+
+/**
+ * \brief      Generates a hexdump of the bytes and assignes the string type child to a map parent
+ *
+ * \param      parent  Where to add the child RzStructuredData
+ * \param[in]  key     The key to assign the child RzStructuredData
+ * \param      v       The bytes value to hexdump and assign to the child
+ * \param      v_size  The max size of the bytes value
+ * \param      fmt     The format to use when dumping the bytes
+ *
+ * \return     On success returns true, otherwise false.
+ */
+RZ_API bool rz_structured_data_map_add_bytes(RZ_NONNULL RzStructuredData *parent, RZ_NONNULL const char *key, RZ_NONNULL const ut8 *v, size_t v_size, RzStructuredDataFormat fmt) {
+	rz_return_val_if_fail(parent && parent->type == STRUCTURED_DATA_TYPE_MAP && key && v && fmt < RZ_STRUCTURED_DATA_FORMAT_ENUM_MAX, false);
+
+	char *copy = structured_data_bytes_to_string(v, v_size, fmt);
+	if (!copy) {
+		return false;
+	}
+
+	RzStructuredData *child = structured_data_new_string(copy);
+	return structured_data_map_add(parent, key, child);
+}
+
+/**
+ * \brief      Adds NULL type child to a parent and assigns it a map key
+ *
+ * \param      parent  Where to add the child RzStructuredData
+ * \param[in]  key     The key to assign the child RzStructuredData
+ * \return     On success returns true, otherwise false.
+ */
+RZ_API bool rz_structured_data_map_add_null(RZ_NONNULL RzStructuredData *parent, RZ_NONNULL const char *key) {
+	rz_return_val_if_fail(parent && parent->type == STRUCTURED_DATA_TYPE_MAP && key, false);
+	RzStructuredData *child = RZ_NEW0(RzStructuredData);
+	if (!child) {
+		return false;
+	}
+	child->type = STRUCTURED_DATA_TYPE_NULL;
+
 	return structured_data_map_add(parent, key, child);
 }
 
@@ -424,7 +580,7 @@ RZ_API bool rz_structured_data_array_add_signed(RZ_NONNULL RzStructuredData *par
  * \brief      Adds double type child to an array type parent
  *
  * \param      parent  Where to add the child RzStructuredData
- * \param      n       The value to assign to the child
+ * \param      d       The value to assign to the child
  *
  * \return     On success returns true, otherwise false.
  */
@@ -436,10 +592,27 @@ RZ_API bool rz_structured_data_array_add_double(RZ_NONNULL RzStructuredData *par
 }
 
 /**
- * \brief      Adds signed type child to an array type parent
+ * \brief      Add a float to an array without widening its serialization precision.
+ *
+ * JSON and YAML retain float precision, so 0.1f is serialized as 0.1.
  *
  * \param      parent  Where to add the child RzStructuredData
- * \param      n       The value to assign to the child
+ * \param      f       The value to assign to the child
+ *
+ * \return     On success returns true, otherwise false.
+ */
+RZ_API bool rz_structured_data_array_add_float(RZ_NONNULL RzStructuredData *parent, float f) {
+	rz_return_val_if_fail(parent && parent->type == STRUCTURED_DATA_TYPE_ARRAY, false);
+
+	RzStructuredData *child = structured_data_new_float(f);
+	return structured_data_array_add(parent, child);
+}
+
+/**
+ * \brief      Adds boolean type child to an array type parent
+ *
+ * \param      parent  Where to add the child RzStructuredData
+ * \param      b       The value to assign to the child
  *
  * \return     On success returns true, otherwise false.
  */
@@ -454,7 +627,7 @@ RZ_API bool rz_structured_data_array_add_boolean(RZ_NONNULL RzStructuredData *pa
  * \brief      Adds a null terminated string type child to an array type parent
  *
  * \param      parent  Where to add the child RzStructuredData
- * \param      n       The value to assign to the child
+ * \param      s       The string value to assign to the child
  *
  * \return     On success returns true, otherwise false.
  */
@@ -467,6 +640,68 @@ RZ_API bool rz_structured_data_array_add_string(RZ_NONNULL RzStructuredData *par
 	}
 
 	RzStructuredData *child = structured_data_new_string(copy);
+	return structured_data_array_add(parent, child);
+}
+
+/**
+ * \brief      Adds a null terminated string type child (with a max size of n) to an array type parent
+ *
+ * \param      parent  Where to add the child RzStructuredData
+ * \param      s       The string value to assign to the child
+ * \param      s_len   The size of the string value
+ *
+ * \return     On success returns true, otherwise false.
+ */
+RZ_API bool rz_structured_data_array_add_string_n(RZ_NONNULL RzStructuredData *parent, RZ_NONNULL const char *s, size_t s_len) {
+	rz_return_val_if_fail(parent && parent->type == STRUCTURED_DATA_TYPE_ARRAY && s, false);
+
+	char *copy = rz_str_ndup(s, s_len);
+	if (!copy) {
+		return false;
+	}
+
+	RzStructuredData *child = structured_data_new_string(copy);
+	return structured_data_array_add(parent, child);
+}
+
+/**
+ * \brief      Generates a hexdump of the bytes and assignes the string type child to an array type parent
+ *
+ * \param      parent  Where to add the child RzStructuredData
+ * \param      v       The bytes value to hexdump and assign to the child
+ * \param      v_size  The max size of the bytes value
+ * \param      fmt     The format to use when dumping the bytes
+ *
+ * \return     On success returns true, otherwise false.
+ */
+RZ_API bool rz_structured_data_array_add_bytes(RZ_NONNULL RzStructuredData *parent, RZ_NONNULL const ut8 *v, size_t v_size, RzStructuredDataFormat fmt) {
+	rz_return_val_if_fail(parent && parent->type == STRUCTURED_DATA_TYPE_ARRAY && v && fmt < RZ_STRUCTURED_DATA_FORMAT_ENUM_MAX, false);
+
+	char *copy = structured_data_bytes_to_string(v, v_size, fmt);
+	if (!copy) {
+		return false;
+	}
+
+	RzStructuredData *child = structured_data_new_string(copy);
+	return structured_data_array_add(parent, child);
+}
+
+/**
+ * \brief      Adds NULL type child to an array type parent
+ *
+ * \param      parent  Where to add the child RzStructuredData
+ *
+ * \return     On success returns true, otherwise false.
+ */
+RZ_API bool rz_structured_data_array_add_null(RZ_NONNULL RzStructuredData *parent) {
+	rz_return_val_if_fail(parent && parent->type == STRUCTURED_DATA_TYPE_ARRAY, false);
+
+	RzStructuredData *child = RZ_NEW0(RzStructuredData);
+	if (!child) {
+		return false;
+	}
+	child->type = STRUCTURED_DATA_TYPE_NULL;
+
 	return structured_data_array_add(parent, child);
 }
 
@@ -520,11 +755,21 @@ static void structured_data_iterate_over(StructuredDataIterOver *sdio, const RzS
 	case STRUCTURED_DATA_TYPE_DOUBLE:
 		sdio->fit->val_double(sdio->user, sd->v_double);
 		return;
+	case STRUCTURED_DATA_TYPE_FLOAT:
+		if (sdio->fit->val_float) {
+			sdio->fit->val_float(sdio->user, sd->v_float);
+		} else {
+			sdio->fit->val_double(sdio->user, sd->v_float);
+		}
+		return;
 	case STRUCTURED_DATA_TYPE_BOOL:
 		sdio->fit->val_bool(sdio->user, sd->v_bool);
 		return;
 	case STRUCTURED_DATA_TYPE_STRING:
 		sdio->fit->val_string(sdio->user, sd->v_string);
+		return;
+	case STRUCTURED_DATA_TYPE_NULL:
+		sdio->fit->val_null(sdio->user);
 		return;
 	default:
 		rz_warn_if_reached();
@@ -533,11 +778,14 @@ static void structured_data_iterate_over(StructuredDataIterOver *sdio, const RzS
 }
 
 /**
- * \brief      Iterates over a given RzStructuredData using the provided iterator
+ * \brief      Visit structured data using the supplied callbacks.
+ *
+ * Zero-initialize the iterator before assigning callbacks so optional callbacks
+ * default to NULL. Float entries fall back to val_double if val_float is NULL.
  *
  * \param[in]  sd        The RzStructuredData to iterate over
  * \param[in]  iterator  The iterator to use
- * \param      user      The user ponter (can be null)
+ * \param      user      Callback context (may be NULL)
  */
 RZ_API void rz_structured_data_iterate(RZ_NONNULL const RzStructuredData *sd, RZ_NONNULL const RzStructuredDataIterator *iterator, RZ_NULLABLE void *user) {
 	rz_return_if_fail(sd && iterator && iterator);

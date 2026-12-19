@@ -78,7 +78,7 @@ typedef struct rz_code_annotation_t {
  */
 typedef struct rz_annotated_code_t {
 	char *code; /**< Decompiled code. RzAnnotatedCode owns this string and it must free it. */
-	RzVector /*<RzCodeAnnotation>*/ annotations; /**< @ref RzVector <RzCodeAnnotation> contains the list of annotations for the decompiled code. */
+	RzVector /*<RzCodeAnnotation>*/ annotations; /**< Contains the list of annotations for the decompiled code. */
 } RzAnnotatedCode;
 
 /**
@@ -164,7 +164,7 @@ RZ_API RzPVector /*<RzCodeAnnotation *>*/ *rz_annotated_code_annotations_range(R
 /**
  * @brief Returns the offset for every line of decompiled code in the specified RzAnnotatedCode.
  *
- * Creates an @ref RzVector <ut64> and inserts the offsets for every seperate line of decompiled code in
+ * Creates an @ref RzVector <ut64> and inserts the offsets for every separate line of decompiled code in
  * the specified RzAnnotatedCode.
  * If a line of decompiled code doesn't have a unique offset, UT64_MAX is inserted as its offset.
  *

@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 
 #include "avr_esil.h"
+#include "address.h"
 #include <rz_crypto.h>
 
 /** \file avr_esil.c
@@ -47,7 +48,7 @@ typedef struct _opcodes_tag_ {
 	ut64 type;
 } OPCODE_DESC;
 
-static OPCODE_DESC *avr_op_analyze(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut8 *buf, int len, CPU_MODEL *cpu);
+static OPCODE_DESC *avr_op_analyze(RzAnalysis *analysis, RzAnalysisOp *op, ut64 next_pc, const ut8 *buf, int len, CPU_MODEL *cpu);
 
 #define CPU_MODEL_DECL(model, pc, consts) \
 	{ \
@@ -144,15 +145,15 @@ CPU_MODEL cpu_models[] = {
 	{ .model = "ATmega1281", .pc = 16, .inherit = "ATmega640" },
 	{ .model = "ATmega2560", .pc = 17, .inherit = "ATmega640" },
 	{ .model = "ATmega2561", .pc = 17, .inherit = "ATmega640" },
-	{ .model = "ATmega88", .pc = 8, .inherit = "ATmega8" },
+	{ .model = "ATmega88", .pc = 13, .inherit = "ATmega8" },
 	//	CPU_MODEL_DECL ("ATmega168",   13, 512, 512),
 	// last model is the default AVR - ATmega8 forever!
 	{ .model = "ATmega8", .pc = 13, .consts = { cpu_reg_common, cpu_memsize_common, cpu_pagesize_5_bits, NULL } },
 };
 
-static CPU_MODEL *get_cpu_model(char *model);
+static CPU_MODEL *get_cpu_model(const char *model);
 
-static CPU_MODEL *__get_cpu_model_recursive(char *model) {
+static CPU_MODEL *__get_cpu_model_recursive(const char *model) {
 	if (!model) {
 		return &cpu_models[0];
 	}
@@ -175,7 +176,7 @@ static CPU_MODEL *__get_cpu_model_recursive(char *model) {
 	return cpu;
 }
 
-static CPU_MODEL *get_cpu_model(char *model) {
+static CPU_MODEL *get_cpu_model(const char *model) {
 	if (!model) {
 		return &cpu_models[0];
 	}
@@ -420,12 +421,11 @@ INST_HANDLER(brbx) { // BRBC s, k
 		return;
 	}
 	int s = buf[0] & 0x7;
-	ut64 jump = op->addr + ((((buf[1] & 0x03) << 6) | ((buf[0] & 0xf8) >> 2)) | (buf[1] & 0x2 ? ~((int)0x7f) : 0)) + 2;
 	ESIL_A("%d,1,<<,sreg,&,", s); // SREG(s)
 	ESIL_A(buf[1] & 0x4
 			? "!," // BRBC => branch if cleared
 			: "!,!,"); // BRBS => branch if set
-	ESIL_A("?{,%" PFMT64d ",pc,=,},", jump); // ?true => jmp
+	ESIL_A("?{,%" PFMT64d ",pc,=,},", op->jump); // ?true => jmp
 }
 
 INST_HANDLER(break) { // BREAK
@@ -999,13 +999,11 @@ INST_HANDLER(rcall) { // RCALL k
 	if (len < 2) {
 		return;
 	}
-	// target address
-	ut64 jump = op->addr + ((((((buf[1] & 0xf) << 8) | buf[0]) << 1) | (((buf[1] & 0x8) ? ~((int)0x1fff) : 0))) + 2);
 	// esil
 	ESIL_A("pc,"); // esil already points to next
 		       // instruction (@ret)
 	__generic_push(op, CPU_PC_SIZE(cpu)); // push @ret addr
-	ESIL_A("%" PFMT64d ",pc,=,", jump); // jump!
+	ESIL_A("%" PFMT64d ",pc,=,", op->jump); // jump!
 }
 
 INST_HANDLER(ret) { // RET
@@ -1025,9 +1023,7 @@ INST_HANDLER(reti) { // RETI
 }
 
 INST_HANDLER(rjmp) { // RJMP k
-	st32 loc = (((((buf[1] & 0xf) << 9) | (buf[0] << 1))) | (buf[1] & 0x8 ? ~(0x1fff) : 0)) + 2;
-	ut64 jump = op->addr + loc;
-	ESIL_A("%" PFMT64d ",pc,=,", jump);
+	ESIL_A("%" PFMT64d ",pc,=,", op->jump);
 }
 
 INST_HANDLER(ror) { // ROR Rd
@@ -1135,7 +1131,7 @@ INST_HANDLER(sbix) { // SBIC A, b
 	// read port a and clear bit b
 	io_port = __generic_io_dest(a, 0, cpu);
 	ESIL_A("%d,1,<<,%s,&,", b, rz_strbuf_get(io_port)); // IO(A,b)
-	ESIL_A((buf[1] & 0xe) == 0xc
+	ESIL_A(!(buf[1] & 2)
 			? "!," // SBIC => branch if 0
 			: "!,!,"); // SBIS => branch if 1
 	ESIL_A("?{,%" PFMT64d ",pc,=,},", op->jump); // ?true => jmp
@@ -1179,7 +1175,7 @@ INST_HANDLER(spm) { // SPM Z+
 	ut64 spmcsr;
 
 	// read SPM Control Register (SPMCR)
-	rz_analysis_esil_reg_read(analysis->esil, "spmcsr", &spmcsr, NULL);
+	rz_analysis_esil_reg_read(rz_analysis_get_esil(analysis), "spmcsr", &spmcsr, NULL);
 
 	// clear SPMCSR
 	ESIL_A("0x7c,spmcsr,&=,");
@@ -1363,7 +1359,7 @@ OPCODE_DESC opcodes[] = {
 	INST_LAST
 };
 
-static OPCODE_DESC *avr_op_analyze(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut8 *buf, int len, CPU_MODEL *cpu) {
+static OPCODE_DESC *avr_op_analyze(RzAnalysis *analysis, RzAnalysisOp *op, ut64 next_pc, const ut8 *buf, int len, CPU_MODEL *cpu) {
 	OPCODE_DESC *opcode_desc;
 	if (len < 2) {
 		return NULL;
@@ -1377,8 +1373,11 @@ static OPCODE_DESC *avr_op_analyze(RzAnalysis *analysis, RzAnalysisOp *op, ut64 
 		if ((ins & opcode_desc->mask) == opcode_desc->selector) {
 			fail = 0;
 
-			// start void esil expression
+			// ESIL pre-advances the PC before evaluating the instruction.
 			rz_strbuf_set(&op->esil, "");
+			if (next_pc != op->addr + op->size && (op->fail == next_pc || !rz_analysis_op_nonlinear(op->type))) {
+				ESIL_A("%" PFMT64u ",pc,=,", next_pc);
+			}
 
 			// handle opcode
 			opcode_desc->handler(analysis, op, buf, len, &fail, cpu);
@@ -1405,9 +1404,10 @@ static OPCODE_DESC *avr_op_analyze(RzAnalysis *analysis, RzAnalysisOp *op, ut64 
 }
 
 static bool avr_custom_des(RzAnalysisEsil *esil) {
-	if (!esil || !esil->analysis || !esil->analysis->reg) {
+	if (!esil) {
 		return false;
 	}
+
 	ut64 arg;
 	if (!__esil_pop_argument(esil, &arg)) {
 		return false;
@@ -1487,9 +1487,10 @@ static bool avr_custom_spm_page_erase(RzAnalysisEsil *esil) {
 	ut64 addr, page_size_bits, i;
 
 	// sanity check
-	if (!esil || !esil->analysis || !esil->analysis->reg) {
+	if (!esil || !esil->panalysis) {
 		return false;
 	}
+	RzAnalysis *analysis = esil->panalysis;
 
 	// get target address
 	if (!__esil_pop_argument(esil, &addr)) {
@@ -1497,7 +1498,7 @@ static bool avr_custom_spm_page_erase(RzAnalysisEsil *esil) {
 	}
 
 	// get details about current MCU and fix input address
-	cpu = get_cpu_model(esil->analysis->cpu);
+	cpu = get_cpu_model(rz_analysis_get_cpu(analysis));
 	page_size_bits = const_get_value(const_by_name(cpu, CPU_CONST_PARAM, "page_size"));
 
 	// align base address to page_size_bits
@@ -1521,9 +1522,10 @@ static bool avr_custom_spm_page_fill(RzAnalysisEsil *esil) {
 	ut8 r0, r1;
 
 	// sanity check
-	if (!esil || !esil->analysis || !esil->analysis->reg) {
+	if (!esil || !esil->panalysis) {
 		return false;
 	}
+	RzAnalysis *analysis = esil->panalysis;
 
 	// get target address, r0, r1
 	if (!__esil_pop_argument(esil, &addr)) {
@@ -1541,7 +1543,7 @@ static bool avr_custom_spm_page_fill(RzAnalysisEsil *esil) {
 	r1 = i;
 
 	// get details about current MCU and fix input address
-	cpu = get_cpu_model(esil->analysis->cpu);
+	cpu = get_cpu_model(rz_analysis_get_cpu(analysis));
 	page_size_bits = const_get_value(const_by_name(cpu, CPU_CONST_PARAM, "page_size"));
 
 	// align and crop base address
@@ -1562,9 +1564,10 @@ static bool avr_custom_spm_page_write(RzAnalysisEsil *esil) {
 	ut64 addr, page_size_bits, tmp_page;
 
 	// sanity check
-	if (!esil || !esil->analysis || !esil->analysis->reg) {
+	if (!esil || !esil->panalysis) {
 		return false;
 	}
+	RzAnalysis *analysis = esil->panalysis;
 
 	// get target address
 	if (!__esil_pop_argument(esil, &addr)) {
@@ -1573,7 +1576,7 @@ static bool avr_custom_spm_page_write(RzAnalysisEsil *esil) {
 
 	// get details about current MCU and fix input address and base address
 	// of the internal temporary page
-	cpu = get_cpu_model(esil->analysis->cpu);
+	cpu = get_cpu_model(rz_analysis_get_cpu(analysis));
 	page_size_bits = const_get_value(const_by_name(cpu, CPU_CONST_PARAM, "page_size"));
 	rz_analysis_esil_reg_read(esil, "_page", &tmp_page, NULL);
 
@@ -1582,43 +1585,36 @@ static bool avr_custom_spm_page_write(RzAnalysisEsil *esil) {
 
 	// perform writing
 	// RZ_LOG_DEBUG("SPM_PAGE_WRITE %ld bytes @ 0x%08" PFMT64x ".\n", page_size, addr);
-	if (!(t = malloc(1 << page_size_bits))) {
+	if (!(t = malloc((ut64)1 << page_size_bits))) {
 		RZ_LOG_ERROR("Cannot alloc a buffer for copying the temporary page.\n");
 		return false;
 	}
 	rz_analysis_esil_mem_read(esil, tmp_page, (ut8 *)t, 1 << page_size_bits);
 	rz_analysis_esil_mem_write(esil, addr, (ut8 *)t, 1 << page_size_bits);
+	free(t);
 
 	return true;
 }
 
 static int esil_avr_hook_reg_write(RzAnalysisEsil *esil, const char *name, ut64 *val) {
-	CPU_MODEL *cpu;
-
-	if (!esil || !esil->analysis) {
+	if (!esil || !esil->panalysis || !rz_str_startswith(name, "pc")) {
 		return 0;
 	}
 
-	// select cpu info
-	cpu = get_cpu_model(esil->analysis->cpu);
-
-	// crop registers and force certain values
+	ut64 mask = avr_pc_mask(rz_analysis_get_cpu(esil->panalysis));
 	if (!strcmp(name, "pc")) {
-		*val &= CPU_PC_MASK(cpu);
+		*val &= mask;
 	} else if (!strcmp(name, "pcl")) {
-		if (cpu->pc < 8) {
-			*val &= MASK(8);
-		}
+		*val &= mask & UT16_MAX;
 	} else if (!strcmp(name, "pch")) {
-		*val = cpu->pc > 8
-			? *val & MASK(cpu->pc - 8)
-			: 0;
+		*val &= (mask >> 16) & UT16_MAX;
 	}
 
 	return 0;
 }
 
-RZ_IPI int rz_avr_esil_init(RzAnalysisEsil *esil) {
+RZ_IPI bool rz_avr_esil_init(void *pesil) {
+	RzAnalysisEsil *esil = pesil;
 	if (!esil) {
 		return false;
 	}
@@ -1631,12 +1627,8 @@ RZ_IPI int rz_avr_esil_init(RzAnalysisEsil *esil) {
 	return true;
 }
 
-RZ_IPI int rz_avr_esil_fini(RzAnalysisEsil *esil) {
-	return true;
-}
-
-RZ_IPI void rz_avr_esil_opcode(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut8 *buf, int len) {
+RZ_IPI void rz_avr_esil_opcode(RzAnalysis *analysis, RzAnalysisOp *op, ut64 next_pc, const ut8 *buf, int len) {
 	// select cpu info
-	CPU_MODEL *cpu = get_cpu_model(analysis->cpu);
-	avr_op_analyze(analysis, op, addr, buf, len, cpu);
+	CPU_MODEL *cpu = get_cpu_model(rz_analysis_get_cpu(analysis));
+	avr_op_analyze(analysis, op, next_pc, buf, len, cpu);
 }

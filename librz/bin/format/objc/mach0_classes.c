@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 deroad <deroad@kumo.xn--q9jyb4c>
 // SPDX-FileCopyrightText: 2015-2020 inisider <inisider@gmail.com>
 // SPDX-FileCopyrightText: 2015-2020 pancake <pancake@nopcode.org>
 // SPDX-License-Identifier: LGPL-3.0-only
@@ -146,7 +147,7 @@ static mach0_ut va2pa(mach0_ut p, ut32 *offset, ut32 *left, RzBinFile *bf) {
 
 	struct MACH0_(obj_t) *bin = (struct MACH0_(obj_t) *)obj->bin_obj;
 	if (bin->va2pa) {
-		return bin->va2pa(p, offset, left, bf);
+		return bin->va2pa(p, offset, left, bin->user);
 	}
 
 	const RzPVector *sctns = bin->sections_cache;
@@ -293,7 +294,7 @@ static void get_ivar_list_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, RzBinClass
 				goto error;
 			}
 			char *name;
-			if (bin->has_crypto) {
+			if (bin->is_encrypted) {
 				name = rz_str_dup("some_encrypted_data");
 				left = strlen(name) + 1;
 			} else {
@@ -315,7 +316,6 @@ static void get_ivar_list_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, RzBinClass
 		r = va2pa(i.type, NULL, &left, bf);
 		if (r) {
 			struct MACH0_(obj_t) *bin = (struct MACH0_(obj_t) *)bf->o->bin_obj;
-			int is_crypted = bin->has_crypto;
 			if (r + left < r) {
 				goto error;
 			}
@@ -323,7 +323,7 @@ static void get_ivar_list_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, RzBinClass
 				goto error;
 			}
 			char *type = NULL;
-			if (is_crypted == 1) {
+			if (bin->is_encrypted) {
 				type = rz_str_dup("some_encrypted_data");
 				// 	left = strlen (name) + 1;
 			} else {
@@ -448,7 +448,7 @@ static void get_objc_property_list(mach0_ut p, RzBinFile *bf, RzBuffer *buf, RzB
 			if (r + left < r) {
 				goto error;
 			}
-			if (bin->has_crypto) {
+			if (bin->is_encrypted) {
 				name = rz_str_dup("some_encrypted_data");
 				left = strlen(name) + 1;
 			} else {
@@ -606,7 +606,7 @@ static void get_method_list_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, char *cl
 			if (r > bf->size || r + MAX_CLASS_NAME_LEN > bf->size) {
 				goto error;
 			}
-			if (bin->has_crypto) {
+			if (bin->is_encrypted) {
 				name = rz_str_dup("some_encrypted_data");
 				left = strlen(name) + 1;
 			} else {
@@ -619,7 +619,6 @@ static void get_method_list_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, char *cl
 				}
 			}
 			copy_sym_name_with_namespace(class_name, name, method);
-			RZ_FREE(name);
 		}
 
 		r = va2pa(m.types, NULL, &left, bf);
@@ -631,7 +630,7 @@ static void get_method_list_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, char *cl
 			if (r + left < r || r > bf->size || r + left > bf->size) {
 				goto error;
 			}
-			if (bin->has_crypto) {
+			if (bin->is_encrypted) {
 				rtype = rz_str_dup("some_encrypted_data");
 				left = strlen(rtype) + 1;
 			} else {
@@ -641,17 +640,22 @@ static void get_method_list_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, char *cl
 					goto error;
 				}
 				if (rz_buf_read_at(buf, r, (ut8 *)rtype, left) != left) {
-					free(rtype);
 					goto error;
 				}
 				rtype[left] = 0;
 			}
-			method->rtype = rz_str_dup(rtype);
-			RZ_FREE(rtype);
+			method->rtype = rz_str_constpool_get(&bf->rbin->constpool, rtype);
+			if (!method->rtype) {
+				goto error;
+			}
 		}
 
 		method->vaddr = m.imp;
 		if (!method->vaddr) {
+			if (method) {
+				RZ_FREE(method->name);
+				RZ_FREE(method->classname);
+			}
 			RZ_FREE(method);
 			goto next;
 		}
@@ -669,11 +673,18 @@ static void get_method_list_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, char *cl
 	next:
 		p += read_size;
 		offset += read_size;
+		RZ_FREE(name);
+		RZ_FREE(rtype);
 	}
 	return;
 error:
-	RZ_FREE(method);
 	RZ_FREE(name);
+	RZ_FREE(rtype);
+	if (method) {
+		RZ_FREE(method->name);
+		RZ_FREE(method->classname);
+	}
+	RZ_FREE(method);
 	return;
 }
 
@@ -795,7 +806,7 @@ static void get_protocol_list_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, RzBinC
 			if (r > bf->size || r + left > bf->size) {
 				return;
 			}
-			if (bin->has_crypto) {
+			if (bin->is_encrypted) {
 				name = rz_str_dup("some_encrypted_data");
 				left = strlen(name) + 1;
 			} else {
@@ -945,7 +956,7 @@ static char *get_class_name(mach0_ut p, RzBinFile *bf, RzBuffer *buf) {
 		if (r > bf->size || r + MAX_CLASS_NAME_LEN > bf->size) {
 			return NULL;
 		}
-		if (bin->has_crypto) {
+		if (bin->is_encrypted) {
 			return rz_str_dup("some_encrypted_data");
 		} else {
 			int name_len = RZ_MIN(MAX_CLASS_NAME_LEN, left);
@@ -1039,7 +1050,8 @@ static void get_class_ro_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, ut32 *is_me
 		if (r > bf->size || r + left > bf->size) {
 			return;
 		}
-		if (bin->has_crypto) {
+		if (bin->is_encrypted) {
+			RZ_FREE(klass->name);
 			klass->name = rz_str_dup("some_encrypted_data");
 			left = strlen(klass->name) + 1;
 		} else {
@@ -1051,6 +1063,7 @@ static void get_class_ro_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, ut32 *is_me
 					rc = 0;
 				}
 				name[rc] = 0;
+				RZ_FREE(klass->name);
 				klass->name = demangle_classname(name);
 				free(name);
 			}
@@ -1058,9 +1071,9 @@ static void get_class_ro_t(mach0_ut p, RzBinFile *bf, RzBuffer *buf, ut32 *is_me
 		sdb_num_set(bin->kv, rz_strf(tmpbuf, "objc_class_%s.offset", klass->name), s);
 	}
 #ifdef RZ_BIN_MACH064
-	sdb_set(bin->kv, "objc_class.format", "lllll isa super cache vtable data");
+	sdb_set(bin->kv, "objc_class.format", "x8x8x8x8x8 isa super cache vtable data");
 #else
-	sdb_set(bin->kv, "objc_class.format", "xxxxx isa super cache vtable data");
+	sdb_set(bin->kv, "objc_class.format", "x4x4x4x4x4 isa super cache vtable data");
 #endif
 
 	if (cro.baseMethods > 0) {
@@ -1190,9 +1203,9 @@ RZ_API RZ_OWN RzPVector /*<RzBinClass *>*/ *MACH0_(parse_classes)(RzBinFile *bf,
 		return NULL;
 	}
 	bigendian = bf->o->info->big_endian;
-	struct MACH0_(obj_t) *obj = bf->o->bin_obj;
-
-	RzBuffer *buf = obj->buf_patched ? obj->buf_patched : bf->buf;
+	// read from the virtual file with the patched relocs, when available
+	RzBinVirtualFile *patched = rz_bin_object_get_virtual_file(bf->o, MACH0_VFILE_NAME_PATCHED);
+	RzBuffer *buf = patched && patched->buf ? patched->buf : bf->buf;
 
 	RzSkipList *relocs = MACH0_(get_relocs)(bf->o->bin_obj);
 
@@ -1340,16 +1353,21 @@ static RzPVector /*<RzBinClass *>*/ *MACH0_(parse_categories)(RzBinFile *bf, RzB
 			goto error;
 		}
 		if (!(klass->fields = rz_list_newf((RzListFree)rz_bin_class_field_free))) {
+			rz_list_free(klass->methods);
 			RZ_FREE(klass);
 			goto error;
 		}
 		if (!read_ptr_pa(bf, buf, paddr + i, &p)) {
+			rz_list_free(klass->methods);
+			rz_list_free(klass->fields);
 			RZ_FREE(klass);
 			goto error;
 		}
 		MACH0_(get_category_t)
 		(p, bf, buf, klass, relocs, oi);
 		if (!klass->name) {
+			rz_list_free(klass->methods);
+			rz_list_free(klass->fields);
 			RZ_FREE(klass);
 			continue;
 		}

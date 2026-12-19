@@ -416,6 +416,90 @@ static bool test_enum_types(void) {
 	mu_end;
 }
 
+static bool test_enum_get_bitfield(void) {
+	RzTypeDB *typedb = rz_type_db_new();
+	mu_assert_notnull(typedb, "Couldn't create new RzTypeDB");
+	const char *types_dir = TEST_BUILD_TYPES_DIR;
+	rz_type_db_init(typedb, types_dir, "x86", 64, "linux");
+
+	// A flag enum modeled on access(2)'s mode argument, plus a member above bit
+	// 32 to exercise 64-bit handling.
+	RzBaseType *e = rz_type_base_type_new(RZ_BASE_TYPE_KIND_ENUM);
+	mu_assert_notnull(e, "new enum base type");
+	e->name = strdup("access_def");
+	RzTypeEnumCase cases[] = {
+		{ .name = strdup("F_OK"), .val = 0x0 },
+		{ .name = strdup("X_OK"), .val = 0x1 },
+		{ .name = strdup("W_OK"), .val = 0x2 },
+		{ .name = strdup("R_OK"), .val = 0x4 },
+		{ .name = strdup("HIGH"), .val = 0x100000000LL },
+	};
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(cases); i++) {
+		rz_vector_push(&e->enum_data.cases, &cases[i]);
+	}
+	mu_assert_true(rz_type_db_save_base_type(typedb, e), "register enum");
+
+	// The issue #2344 case: access(2) mode 6 == R_OK | W_OK decomposes to the OR
+	// of its flag members (bits are visited low-to-high).
+	mu_assert_streq_free(rz_type_db_enum_get_bitfield(typedb, "access_def", 6),
+		"access_def.W_OK | access_def.R_OK", "OR of two flag members");
+	// A single set bit still resolves to that one (qualified) member.
+	mu_assert_streq_free(rz_type_db_enum_get_bitfield(typedb, "access_def", 4),
+		"access_def.R_OK", "single flag member");
+	// 64-bit: a member above bit 32 is matched (regression for the old 32-bit cap).
+	mu_assert_streq_free(rz_type_db_enum_get_bitfield(typedb, "access_def", 0x100000004LL),
+		"access_def.R_OK | access_def.HIGH", "64-bit flag member");
+	// A value with a set bit that has no matching member does not decompose.
+	mu_assert_null(rz_type_db_enum_get_bitfield(typedb, "access_def", 8), "no member for bit 3");
+	// Zero never decomposes (the exact F_OK=0 case belongs to enum_member_by_val).
+	mu_assert_null(rz_type_db_enum_get_bitfield(typedb, "access_def", 0), "zero value");
+	// A non-enum type, and an unknown type, both yield NULL.
+	mu_assert_null(rz_type_db_enum_get_bitfield(typedb, "int", 6), "non-enum type");
+	mu_assert_null(rz_type_db_enum_get_bitfield(typedb, "no_such_type", 6), "unknown type");
+
+	rz_type_db_free(typedb);
+	mu_end;
+}
+
+static bool test_enum_underlying_type(void) {
+	RzTypeDB *typedb = rz_type_db_new();
+	mu_assert_notnull(typedb, "Couldn't create new RzTypeDB");
+	const char *types_dir = TEST_BUILD_TYPES_DIR;
+	rz_type_db_init(typedb, types_dir, "x86", 64, "linux");
+
+	// C23 enum with a fixed underlying type. A single-token primitive type is
+	// used here since that is what the bundled grammar revision already parses.
+	char *error_msg = NULL;
+	RzType *ttype = rz_type_parse_string_single(typedb->parser, "enum EU : uint64_t { A = 1, B = 2 };", &error_msg);
+	mu_assert_notnull(ttype, "enum with underlying type parses");
+	mu_assert_null(error_msg, "no parse error");
+
+	RzBaseType *base = rz_type_db_get_base_type(typedb, "EU");
+	mu_assert_notnull(base, "EU base type exists");
+	mu_assert_eq(RZ_BASE_TYPE_KIND_ENUM, base->kind, "EU is an enum");
+	mu_assert_notnull(base->type, "underlying type stored on the base type");
+	mu_assert_streq_free(rz_type_as_string(typedb, base->type), "uint64_t", "underlying type is uint64_t");
+	mu_assert_streq_free(rz_type_db_base_type_as_string(typedb, base), "enum EU : uint64_t { A = 0x1, B = 0x2 }", "enum renders its underlying type");
+	// enum_bitsize() now derives the width from the underlying type via
+	// rz_type_db_base_get_bitsize(); the concrete value is exercised in the
+	// integration tests since this unit harness does not load atomic widths.
+	rz_type_free(ttype);
+
+	// A classic enum keeps a NULL underlying type and the default int width
+	error_msg = NULL;
+	RzType *plain = rz_type_parse_string_single(typedb->parser, "enum EC { X = 7 };", &error_msg);
+	mu_assert_notnull(plain, "classic enum parses");
+	RzBaseType *bc = rz_type_db_get_base_type(typedb, "EC");
+	mu_assert_notnull(bc, "EC base type exists");
+	mu_assert_null(bc->type, "classic enum has no underlying type");
+	mu_assert_streq_free(rz_type_db_base_type_as_string(typedb, bc), "enum EC { X = 0x7 }", "classic enum renders without an underlying type");
+	mu_assert_eq(rz_type_db_base_get_bitsize(typedb, bc), 32, "classic enum defaults to 32 bits");
+	rz_type_free(plain);
+
+	rz_type_db_free(typedb);
+	mu_end;
+}
+
 static bool test_const_types(void) {
 	RzTypeDB *typedb = rz_type_db_new();
 	mu_assert_notnull(typedb, "Couldn't create new RzTypeDB");
@@ -762,6 +846,32 @@ static bool test_array_types(void) {
 	mu_end;
 }
 
+static bool test_single_typedef_aliases(void) {
+	RzTypeDB *typedb = rz_type_db_new();
+	mu_assert_notnull(typedb, "Couldn't create new RzTypeDB");
+	mu_assert_notnull(typedb->types, "Couldn't create new types hashtable");
+	const char *types_dir = TEST_BUILD_TYPES_DIR;
+	const char *src[] = { "size_t", "uint32_t", "uint64_t", "const size_t" };
+	const char *name[] = { "size_t", "uint32_t", "uint64_t", "size_t" };
+	const bool cnst[] = { false, false, false, true };
+	rz_type_db_init(typedb, types_dir, "x86", 64, "linux");
+	rz_type_db_set_bits(typedb, 64);
+
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(src); i++) {
+		char *error_msg = NULL;
+		RzType *ttype = rz_type_parse_string_single(typedb->parser, src[i], &error_msg);
+		mu_assert_notnull(ttype, "typedef alias parse successful");
+		mu_assert_null(error_msg, "parsing errors");
+		mu_assert_eq(ttype->kind, RZ_TYPE_KIND_IDENTIFIER, "parsed type");
+		mu_assert_streq(ttype->identifier.name, name[i], "parsed type");
+		mu_assert_eq(ttype->identifier.is_const, cnst[i], "parsed const");
+		rz_type_free(ttype);
+	}
+
+	rz_type_db_free(typedb);
+	mu_end;
+}
+
 static char *func_ptr_struct = "struct bla { int a; wchar_t (*func)(int a, const char *b); }";
 static char *func_double_ptr_struct = "struct blabla { int a; wchar_t (**funk)(int a, const char *b); }";
 
@@ -907,6 +1017,90 @@ static bool test_struct_array_types(void) {
 	mu_assert_eq(RZ_BASE_TYPE_KIND_STRUCT, base->kind, "not struct");
 	mu_assert_streq(base->name, "alb", "type name");
 	mu_assert_streq_free(rz_type_db_base_type_as_string(typedb, base), array_ptr_struct_test, "type as string with multidimensional array of pointers");
+
+	rz_type_db_free(typedb);
+	mu_end;
+}
+
+static bool test_struct_union_bitfield(void) {
+	RzTypeDB *typedb = rz_type_db_new();
+	mu_assert_notnull(typedb, "Couldn't create new RzTypeDB");
+	const char *types_dir = TEST_BUILD_TYPES_DIR;
+	rz_type_db_init(typedb, types_dir, "x86", 64, "linux");
+	rz_type_db_set_bits(typedb, 64);
+
+	char *error_msg = NULL;
+
+	// Struct with C bitfields: the widths must be kept on the members (#1240)
+	RzType *ttype = rz_type_parse_string_single(typedb->parser, "struct qwe { int a : 4; int b : 16; int c : 3; };", &error_msg);
+	mu_assert_notnull(ttype, "bitfield struct parses");
+	mu_assert_null(error_msg, "no parse error");
+	mu_assert_streq(ttype->identifier.name, "qwe", "qwe struct");
+	rz_type_free(ttype);
+
+	RzBaseType *base = rz_type_db_get_base_type(typedb, "qwe");
+	mu_assert_notnull(base, "qwe base type");
+	mu_assert_eq(RZ_BASE_TYPE_KIND_STRUCT, base->kind, "not struct");
+	mu_assert_eq(3, rz_vector_len(&base->struct_data.members), "three members");
+	RzTypeStructMember *sm0 = rz_vector_index_ptr(&base->struct_data.members, 0);
+	RzTypeStructMember *sm1 = rz_vector_index_ptr(&base->struct_data.members, 1);
+	RzTypeStructMember *sm2 = rz_vector_index_ptr(&base->struct_data.members, 2);
+	mu_assert_streq(sm0->name, "a", "struct member 0 name");
+	mu_assert_eq(sm0->size, 4, "struct member a bitfield width");
+	mu_assert_streq(sm1->name, "b", "struct member 1 name");
+	mu_assert_eq(sm1->size, 16, "struct member b bitfield width");
+	mu_assert_streq(sm2->name, "c", "struct member 2 name");
+	mu_assert_eq(sm2->size, 3, "struct member c bitfield width");
+	// the renderer prints the widths back as " : N" (#1240)
+	mu_assert_streq_free(rz_type_db_base_type_as_string(typedb, base),
+		"struct qwe { int a : 4; int b : 16; int c : 3; }", "struct bitfields rendered");
+	// the pf format uses the packed ":N" bits spec, little-endian order (#314)
+	mu_assert_streq_free(rz_base_type_as_format(typedb, base),
+		":4<:16<:3< a b c", "struct bitfield pf format (little-endian)");
+
+	// Union with C bitfields
+	ttype = rz_type_parse_string_single(typedb->parser, "union uu { int a : 4; int b : 16; };", &error_msg);
+	mu_assert_notnull(ttype, "bitfield union parses");
+	mu_assert_null(error_msg, "no parse error");
+	rz_type_free(ttype);
+
+	base = rz_type_db_get_base_type(typedb, "uu");
+	mu_assert_notnull(base, "uu base type");
+	mu_assert_eq(RZ_BASE_TYPE_KIND_UNION, base->kind, "not union");
+	mu_assert_eq(2, rz_vector_len(&base->union_data.members), "two members");
+	RzTypeUnionMember *um0 = rz_vector_index_ptr(&base->union_data.members, 0);
+	RzTypeUnionMember *um1 = rz_vector_index_ptr(&base->union_data.members, 1);
+	mu_assert_eq(um0->size, 4, "union member a bitfield width");
+	mu_assert_eq(um1->size, 16, "union member b bitfield width");
+	mu_assert_streq_free(rz_base_type_as_format(typedb, base),
+		"0:4<:16< a b", "union bitfield pf format (little-endian)");
+
+	// Regression (#1240): loaders record a member's bitfield width in `size` and
+	// leave it 0 for a plain member (e.g. the DWARF reader for "int a"). A size of
+	// 0 must render as a plain member, a non-zero size as a bitfield.
+	RzBaseType *sr = rz_type_base_type_new(RZ_BASE_TYPE_KIND_STRUCT);
+	mu_assert_notnull(sr, "new struct base type");
+	sr->name = strdup("selfref");
+	RzTypeStructMember sm;
+	sm.name = strdup("full");
+	sm.offset = 0;
+	sm.type = rz_type_parse_string_single(typedb->parser, "int", &error_msg);
+	mu_assert_notnull(sm.type, "int type parses");
+	sm.size = 0; // plain member, as a loader such as DWARF records it
+	mu_assert_false(rz_type_struct_member_is_bitfield(&sm), "size 0 is not a bitfield");
+	rz_vector_push(&sr->struct_data.members, &sm);
+	sm.name = strdup("bits");
+	sm.offset = 4;
+	sm.type = rz_type_parse_string_single(typedb->parser, "int", &error_msg);
+	mu_assert_notnull(sm.type, "int type parses");
+	sm.size = 4; // a real bitfield
+	mu_assert_true(rz_type_struct_member_is_bitfield(&sm), "non-zero size is a bitfield");
+	rz_vector_push(&sr->struct_data.members, &sm);
+	mu_assert_true(rz_type_db_save_base_type(typedb, sr), "register selfref");
+	mu_assert_streq_free(rz_type_db_base_type_as_string(typedb, sr),
+		"struct selfref { int full; int bits : 4; }", "plain member is not a bitfield, narrow member is");
+	mu_assert_streq_free(rz_base_type_as_format(typedb, sr),
+		"d4:4< full bits", "plain member keeps its normal pf, bitfield uses :N");
 
 	rz_type_db_free(typedb);
 	mu_end;
@@ -1852,7 +2046,410 @@ bool test_callable_unspecified_parameters(void) {
 	mu_end;
 }
 
+static void arg_suffix_cb(RzStrBuf *sb, const RzCallableArg *arg, void *user) {
+	int *calls = user;
+	(*calls)++;
+	rz_strbuf_appendf(sb, " @ %s", arg->name ? arg->name : "?");
+}
+
+bool test_callable_as_string_with_suffix(void) {
+	RzTypeDB *typedb = rz_type_db_new();
+	const char *types_dir = TEST_BUILD_TYPES_DIR;
+	rz_type_db_init(typedb, types_dir, "x86", 64, "linux");
+
+	RzCallable *callable = rz_type_func_new(typedb, "f", rz_type_identifier_of_base_type_str(typedb, "int"));
+	RzType *type = rz_type_array_of_base_type_str(typedb, "char", 4);
+	rz_type_callable_arg_add(callable, rz_type_callable_arg_new(typedb, "a", type));
+	type = rz_type_identifier_of_base_type_str(typedb, "void *");
+	rz_type_callable_arg_add(callable, rz_type_callable_arg_new(typedb, "p", type));
+	callable->has_unspecified_parameters = true;
+
+	int calls = 0;
+	mu_assert_streq_free(rz_type_callable_as_string_with_suffix(typedb, callable, arg_suffix_cb, &calls),
+		"int f(char a[4] @ a, void * p @ p, ...)", "suffix after each argument, before the varargs");
+	mu_assert_eq(calls, 2, "called once per argument");
+	mu_assert_streq_free(rz_type_callable_as_string_with_suffix(typedb, callable, NULL, NULL),
+		"int f(char a[4], void * p, ...)", "no suffix");
+	mu_assert_streq_free(rz_type_callable_as_string(typedb, callable),
+		"int f(char a[4], void * p, ...)", "same as without a callback");
+
+	rz_type_callable_free(callable);
+	rz_type_db_free(typedb);
+	mu_end;
+}
+
+static bool test_type_format_to_c_declaration_struct(void) {
+	char *s = rz_type_format_to_c_declaration("rgba", "x1x1x1x1 r g b a", NULL);
+	mu_assert_streq_free(s,
+		"struct rgba {\n\tuint8_t r;\n\tuint8_t g;\n\tuint8_t b;\n\tuint8_t a;\n};",
+		"struct from inline pf format");
+	mu_end;
+}
+
+static bool test_type_format_to_c_declaration_union(void) {
+	char *s = rz_type_format_to_c_declaration("onion", "0d4d4d4 a b c", NULL);
+	mu_assert_streq_free(s,
+		"union onion {\n\tint32_t a;\n\tint32_t b;\n\tint32_t c;\n};",
+		"union from leading-0 pf format");
+	mu_end;
+}
+
+static bool test_type_format_to_c_declaration_pointers_and_strings(void) {
+	char *s = rz_type_format_to_c_declaration("ps", "ps ptr str", NULL);
+	mu_assert_streq_free(s,
+		"struct ps {\n\tvoid *ptr;\n\tchar *str;\n};",
+		"pointer and string fields");
+	mu_end;
+}
+
+static bool test_type_format_to_c_declaration_array(void) {
+	char *s = rz_type_format_to_c_declaration("arr", "[4]d4 vals", NULL);
+	mu_assert_streq_free(s,
+		"struct arr {\n\tint32_t vals[4];\n};",
+		"fixed-size array field");
+	mu_end;
+}
+
+static bool test_type_format_to_c_declaration_invalid(void) {
+	char *err = NULL;
+	char *s = rz_type_format_to_c_declaration("", "x4 a", &err);
+	mu_assert_null(s, "empty name rejected");
+	free(err);
+	err = NULL;
+	s = rz_type_format_to_c_declaration("foo", "", &err);
+	mu_assert_null(s, "empty format rejected");
+	free(err);
+	mu_end;
+}
+
+static bool test_type_format_to_c_declaration_registers_base_type(void) {
+	RzTypeDB *typedb = rz_type_db_new();
+	mu_assert_notnull(typedb, "Couldn't create new RzTypeDB");
+	const char *types_dir = TEST_BUILD_TYPES_DIR;
+	rz_type_db_init(typedb, types_dir, "x86", 64, "linux");
+
+	char *decl = rz_type_format_to_c_declaration("point", "d4d4 x y", NULL);
+	mu_assert_notnull(decl, "converted format to declaration");
+
+	char *error_msg = NULL;
+	rz_type_parse_string_stateless(typedb->parser, decl, &error_msg);
+	free(decl);
+
+	RzBaseType *base = rz_type_db_get_base_type(typedb, "point");
+	mu_assert_notnull(base, "type registered in the database");
+	mu_assert_eq(RZ_BASE_TYPE_KIND_STRUCT, base->kind, "registered as struct");
+	mu_assert_eq(rz_vector_len(&base->struct_data.members), 2, "two members");
+
+	RzTypeStructMember *m = rz_vector_index_ptr(&base->struct_data.members, 0);
+	mu_assert_true(rz_type_atomic_str_eq(typedb, m->type, "int32_t"), "first member type");
+	mu_assert_streq(m->name, "x", "first member name");
+	m = rz_vector_index_ptr(&base->struct_data.members, 1);
+	mu_assert_true(rz_type_atomic_str_eq(typedb, m->type, "int32_t"), "second member type");
+	mu_assert_streq(m->name, "y", "second member name");
+
+	rz_type_db_free(typedb);
+	mu_end;
+}
+
+static bool test_typedef_parse_error_and_multi_declarator(void) {
+	RzTypeDB *typedb = rz_type_db_new();
+	mu_assert_notnull(typedb, "Couldn't create new RzTypeDB");
+	const char *types_dir = TEST_BUILD_TYPES_DIR;
+	rz_type_db_init(typedb, types_dir, "x86", 64, "linux");
+
+	char *error_msg = NULL;
+	int r = rz_type_parse_string(typedb, "typedef int my_base_t;\ntypedef my_base_t my_dup_t;\n", &error_msg);
+	mu_assert_eq(r, 0, "initial typedefs parsed");
+	mu_assert_null(error_msg, "no error on initial typedefs");
+
+	// Duplicate typedef targeting an existing typedef (exercises c_parser_get_typedef + c_parser_new_typedef failure)
+	r = rz_type_parse_string(typedb, "typedef my_base_t my_dup_t;\n", &error_msg);
+	mu_assert_neq(r, 0, "duplicate typedef should fail");
+	free(error_msg);
+	error_msg = NULL;
+
+	// Multi-declarator typedef (exercises releasing previous ParserTypePair across iterations)
+	r = rz_type_parse_string(typedb, "typedef int my_multi_a, my_multi_b;\n", &error_msg);
+	mu_assert_eq(r, 0, "multi-declarator typedef parsed");
+	mu_assert_null(error_msg, "no error on multi-declarator typedef");
+	mu_assert_notnull(rz_type_db_get_base_type(typedb, "my_multi_a"), "first declarator registered");
+	mu_assert_notnull(rz_type_db_get_base_type(typedb, "my_multi_b"), "second declarator registered");
+
+	// Multi-declarator typedef failing on the second declarator (exercises cleanup of last_typedef on error)
+	r = rz_type_parse_string(typedb, "typedef int my_multi_c, my_multi_a;\n", &error_msg);
+	mu_assert_neq(r, 0, "multi-declarator duplicate typedef should fail");
+	free(error_msg);
+	error_msg = NULL;
+
+	// Malformed typedef declarator (exercises parse_type_declarator_node failure cleanup)
+	r = rz_type_parse_string(typedb, "typedef int my_bad_fn(int)(int);\n", &error_msg);
+	mu_assert_neq(r, 0, "malformed typedef declarator should fail");
+	free(error_msg);
+	error_msg = NULL;
+
+	rz_type_db_free(typedb);
+	mu_end;
+}
+
+static bool test_c_highlight(void) {
+	const char *source = "/* caf\xc3\xa9 */\n"
+			     "typedef unsigned long size_t;\n"
+			     "struct Point { const char *name; size_t count; int (*callback)(int); };\n"
+			     "enum Mode { READ = 1, WRITE = 0x20 };\n"
+			     "int process(const struct Point *p);\n";
+	RzAnnotatedCode *code = rz_type_c_highlight(source);
+	mu_assert_notnull(code, "C annotations");
+	mu_assert_streq(code->code, source, "source is preserved");
+	const struct {
+		const char *text;
+		RSyntaxHighlightType type;
+	} expected[] = {
+		{ "/* caf\xc3\xa9 */", RZ_SYNTAX_HIGHLIGHT_TYPE_COMMENT },
+		{ "typedef", RZ_SYNTAX_HIGHLIGHT_TYPE_KEYWORD },
+		{ "unsigned long", RZ_SYNTAX_HIGHLIGHT_TYPE_DATATYPE },
+		{ "struct", RZ_SYNTAX_HIGHLIGHT_TYPE_KEYWORD },
+		{ "const", RZ_SYNTAX_HIGHLIGHT_TYPE_KEYWORD },
+		{ "char", RZ_SYNTAX_HIGHLIGHT_TYPE_DATATYPE },
+		{ "callback", RZ_SYNTAX_HIGHLIGHT_TYPE_FUNCTION_NAME },
+		{ "enum", RZ_SYNTAX_HIGHLIGHT_TYPE_KEYWORD },
+		{ "READ", RZ_SYNTAX_HIGHLIGHT_TYPE_CONSTANT_VARIABLE },
+		{ "0x20", RZ_SYNTAX_HIGHLIGHT_TYPE_CONSTANT_VARIABLE },
+		{ "process", RZ_SYNTAX_HIGHLIGHT_TYPE_FUNCTION_NAME },
+	};
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(expected); i++) {
+		size_t start = strstr(source, expected[i].text) - source;
+		size_t end = start + strlen(expected[i].text);
+		bool found = false;
+		RzCodeAnnotation *annotation;
+		rz_vector_foreach (&code->annotations, annotation) {
+			if (annotation->start == start && annotation->end == end &&
+				annotation->syntax_highlight.type == expected[i].type) {
+				found = true;
+				break;
+			}
+		}
+		mu_assert_true(found, expected[i].text);
+	}
+	size_t previous_end = 0;
+	RzCodeAnnotation *annotation;
+	rz_vector_foreach (&code->annotations, annotation) {
+		mu_assert_eq(annotation->type, RZ_CODE_ANNOTATION_TYPE_SYNTAX_HIGHLIGHT, "syntax annotation");
+		mu_assert_true(annotation->start >= previous_end, "sorted, non-overlapping spans");
+		mu_assert_true(annotation->end > annotation->start, "non-empty span");
+		mu_assert_true(annotation->end <= strlen(source), "span within source");
+		previous_end = annotation->end;
+	}
+	rz_annotated_code_free(code);
+
+	const char *fragments[] = { "", " \n", "int *", "struct Broken { int member;", "/* unfinished" };
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(fragments); i++) {
+		code = rz_type_c_highlight(fragments[i]);
+		mu_assert_notnull(code, "partial C annotations");
+		mu_assert_streq(code->code, fragments[i], "partial source is preserved");
+		if (i < 2) {
+			mu_assert_true(rz_vector_empty(&code->annotations), "empty source has no highlights");
+		}
+		rz_annotated_code_free(code);
+	}
+	mu_end;
+}
+
+static bool test_atomic_is_void_typedef(void) {
+	RzTypeDB *typedb = rz_type_db_new();
+	mu_assert_notnull(typedb, "Couldn't create new RzTypeDB");
+	rz_type_db_init(typedb, TEST_BUILD_TYPES_DIR, "x86", 64, "windows");
+
+	char *err = NULL;
+	RzType *t_void = rz_type_parse_string_single(typedb->parser, "void", &err);
+	RzType *t_win_void = rz_type_parse_string_single(typedb->parser, "VOID", &err);
+	RzType *t_void_ptr = rz_type_parse_string_single(typedb->parser, "void *", &err);
+	RzType *t_pvoid = rz_type_parse_string_single(typedb->parser, "PVOID", &err);
+	RzType *t_int = rz_type_parse_string_single(typedb->parser, "int", &err);
+	RzType *t_unknown = rz_type_parse_string_single(typedb->parser, "UnknownVoidAlias", &err);
+	mu_assert_notnull(t_void, "parse void");
+	mu_assert_notnull(t_win_void, "parse VOID");
+	mu_assert_notnull(t_void_ptr, "parse void *");
+	mu_assert_notnull(t_pvoid, "parse PVOID");
+	mu_assert_notnull(t_int, "parse int");
+	mu_assert_notnull(t_unknown, "parse UnknownVoidAlias");
+
+	// Direct void works with and without typedb
+	mu_assert_true(rz_type_atomic_is_void(typedb, t_void), "void is void");
+	mu_assert_true(rz_type_atomic_is_void(NULL, t_void), "void is void without typedb");
+	// Windows VOID typedef resolves to void when typedb is provided
+	mu_assert_true(rz_type_atomic_is_void(typedb, t_win_void), "VOID typedef is void");
+	mu_assert_false(rz_type_atomic_is_void(NULL, t_win_void), "VOID without typedb is not void");
+	// Pointers to void, non-void types, and unknown identifiers are not atomic void
+	mu_assert_false(rz_type_atomic_is_void(typedb, t_void_ptr), "void * is not atomic void");
+	mu_assert_false(rz_type_atomic_is_void(typedb, t_pvoid), "PVOID is not atomic void");
+	mu_assert_false(rz_type_atomic_is_void(typedb, t_int), "int is not atomic void");
+	mu_assert_false(rz_type_atomic_is_void(typedb, t_unknown), "unknown identifier is not void");
+
+	// Cyclic typedef does not infinite-loop and returns false
+	RzBaseType *cyc = rz_type_base_type_new(RZ_BASE_TYPE_KIND_TYPEDEF);
+	cyc->name = rz_str_dup("VoidCycle");
+	cyc->type = RZ_NEW0(RzType);
+	cyc->type->kind = RZ_TYPE_KIND_IDENTIFIER;
+	cyc->type->identifier.name = rz_str_dup("VoidCycle");
+	rz_type_db_save_base_type(typedb, cyc);
+	RzType *t_cyc = rz_type_identifier_of_base_type(typedb, cyc, false);
+	mu_assert_false(rz_type_atomic_is_void(typedb, t_cyc), "cyclic typedef is not void");
+
+	rz_type_free(t_cyc);
+	rz_type_free(t_unknown);
+	rz_type_free(t_int);
+	rz_type_free(t_pvoid);
+	rz_type_free(t_void_ptr);
+	rz_type_free(t_win_void);
+	rz_type_free(t_void);
+	rz_type_db_free(typedb);
+	mu_end;
+}
+
+static bool test_type_parser_leaks_and_errors(void) {
+	// 1. Standalone parser should release its private hash tables on free
+	RzTypeParser *standalone = rz_type_parser_new();
+	mu_assert_notnull(standalone, "standalone parser created");
+	char *errmsg = NULL;
+	RzType *standalone_type = rz_type_parse_string_single(standalone, "int *", &errmsg);
+	mu_assert_notnull(standalone_type, "standalone parser parses pointer type");
+	free(errmsg);
+	rz_type_free(standalone_type);
+	rz_type_parser_free(standalone);
+
+	// Parser initialized with NULL external tables allocates internal ones and frees them on purge
+	RzTypeParser *init_null = rz_type_parser_init(NULL, NULL);
+	mu_assert_notnull(init_null, "parser initialized with NULL tables");
+	rz_type_parser_free_purge(init_null);
+
+	RzTypeDB *typedb = rz_type_db_new();
+	rz_type_db_init(typedb, TEST_BUILD_TYPES_DIR, "x86", 64, "linux");
+
+	// 2. rz_type_parse_reset should keep typedb tables bound instead of allocating orphaned ones
+	rz_type_parse_reset(typedb);
+	errmsg = NULL;
+	mu_assert_eq(rz_type_parse_string(typedb, "struct ResetS { int x; };", &errmsg), 0, "parse after reset");
+	free(errmsg);
+	mu_assert_notnull(rz_type_db_get_struct(typedb, "ResetS"), "parsed struct registered in typedb");
+
+	// 3. Function pointers inside structs, unions, and typedefs must not clone orphaned callables
+	errmsg = NULL;
+	const char *fp_defs =
+		"struct FpStruct { int (*cb)(int a, const char *b); };\n"
+		"union FpUnion { void (*ucb)(int x); };\n"
+		"typedef int (*FpTypedef)(int a, const char *b);\n"
+		"typedef struct MultiTdS { char *a; void *b; } MultiTd, *PMultiTd;\n";
+	mu_assert_eq(rz_type_parse_string(typedb, fp_defs, &errmsg), 0, "parse function pointer definitions");
+	free(errmsg);
+	RzBaseType *fp_struct = rz_type_db_get_struct(typedb, "FpStruct");
+	mu_assert_notnull(fp_struct, "FpStruct registered");
+	mu_assert_notnull(rz_type_db_get_union(typedb, "FpUnion"), "FpUnion registered");
+	mu_assert_notnull(rz_type_db_get_typedef(typedb, "FpTypedef"), "FpTypedef registered");
+	mu_assert_notnull(rz_type_db_get_typedef(typedb, "MultiTd"), "MultiTd registered");
+	mu_assert_notnull(rz_type_db_get_typedef(typedb, "PMultiTd"), "PMultiTd registered");
+
+	RzTypeStructMember *memb = rz_vector_index_ptr(&fp_struct->struct_data.members, 0);
+	char *pretty = rz_type_as_pretty_string(typedb, memb->type, memb->name, RZ_TYPE_PRINT_NO_OPTS, 0);
+	mu_assert_streq_free(pretty, "int (*cb)(int a, const char *b);", "struct function pointer member pretty print");
+
+	// 4. Multi-declarator typedef resolves each declarator and invalid abstract declarators fail cleanly
+	RzBaseType *pmulti = rz_type_db_get_typedef(typedb, "PMultiTd");
+	mu_assert_notnull(pmulti, "PMultiTd typedef exists");
+	mu_assert_eq(RZ_BASE_TYPE_KIND_TYPEDEF, pmulti->kind, "PMultiTd is typedef");
+	mu_assert_streq_free(rz_type_as_string(typedb, pmulti->type), "struct MultiTdS *", "PMultiTd points to MultiTdS");
+
+	// 5. Declaration single parser frees temporary pair/identifiers on both valid and failing paths
+	errmsg = NULL;
+	RzType *decl_ok = rz_type_parse_string_declaration_single(typedb->parser, "int decl_fn(int a, const char *b);", &errmsg);
+	mu_assert_notnull(decl_ok, "valid declaration parsed");
+	mu_assert_eq(decl_ok->kind, RZ_TYPE_KIND_CALLABLE, "declaration parsed as callable");
+	free(errmsg);
+	rz_type_free(decl_ok);
+
+	errmsg = NULL;
+	RzType *decl_dup = rz_type_parse_string_declaration_single(typedb->parser, "int decl_fn(int a);", &errmsg);
+	mu_assert_null(decl_dup, "duplicate callable declaration fails cleanly");
+	free(errmsg);
+
+	errmsg = NULL;
+	RzType *decl_bad = rz_type_parse_string_declaration_single(typedb->parser, "int (*decl_bad)(struct );", &errmsg);
+	mu_assert_null(decl_bad, "malformed function declarator fails cleanly");
+	free(errmsg);
+
+	// 6. Malformed definitions clean up partial parser pairs, identifiers, and base types
+	static const char *const bad_inputs[] = {
+		"struct BadS { int (*f)(struct ); };",
+		"struct BadBit { int (*f)(struct ) : 4; };",
+		"union BadU { int (*f)(struct ); };",
+		"union BadBit { int (*f)(struct ) : 4; };",
+		"union DupU { int a; }; union DupU { int b; };",
+		"enum BadE { OK_CASE = 1, 123 };",
+		"typedef struct { struct S a : 4; } BadTd;",
+		"typedef struct { int a; };",
+		"typedef int (*BadTypedef)(struct );",
+		"typedef int dup_td; typedef char dup_td;",
+		"int bad_decl(struct );",
+		"void fn_bad_param(int (*p)(struct ));",
+		"int (fn_err(struct ))(int);",
+		"int (*(*bad_ptr)(struct ))(int);",
+		"int (*bad_arr[2])(struct );",
+		"void (*my_signal(int sig))(int);",
+		"int (*(*fp)(int a))(int b);",
+		"int (*foo(int a))(struct );",
+		"void (*(*deep_fn(int a))(int b))(int c);",
+		"int fn_unclosed(;",
+		"int (__cdecl *bad_cc)(int);",
+		"void bad_abs_ptr(int * __unaligned);",
+	};
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(bad_inputs); i++) {
+		errmsg = NULL;
+		mu_assert_neq(rz_type_parse_string(typedb, bad_inputs[i], &errmsg), 0, "malformed definition fails");
+		free(errmsg);
+	}
+	mu_assert_false(rz_type_func_exist(typedb, "my_signal"), "failed nested callable does not leak my_signal");
+	mu_assert_false(rz_type_func_exist(typedb, "fp"), "failed nested callable does not leak fp");
+	mu_assert_false(rz_type_func_exist(typedb, "foo"), "failed nested callable does not leak foo");
+	mu_assert_false(rz_type_func_exist(typedb, "deep_fn"), "failed nested callable does not leak deep_fn");
+
+	// Failing nested function declarator must not remove a pre-existing callable with the same name
+	errmsg = NULL;
+	mu_assert_eq(rz_type_parse_string(typedb, "int keep_sig(int x);", &errmsg), 0, "register keep_sig");
+	free(errmsg);
+	RzCallable *keep_sig = rz_type_func_get(typedb, "keep_sig");
+	mu_assert_notnull(keep_sig, "keep_sig exists before nested failure");
+	errmsg = NULL;
+	mu_assert_neq(rz_type_parse_string(typedb, "void (*keep_sig(int sig))(int);", &errmsg), 0,
+		"nested declarator colliding with existing callable fails");
+	free(errmsg);
+	mu_assert_ptreq(rz_type_func_get(typedb, "keep_sig"), keep_sig,
+		"pre-existing callable preserved after nested declarator failure");
+
+	errmsg = NULL;
+	RzType *partial_anon = rz_type_parse_string_single(typedb->parser, "int (*)(struct )", &errmsg);
+	rz_type_free(partial_anon);
+	free(errmsg);
+
+	errmsg = NULL;
+	RzType *bad_single = rz_type_parse_string_single(typedb->parser, "struct )", &errmsg);
+	mu_assert_null(bad_single, "malformed single type fails cleanly");
+	mu_assert_notnull(errmsg, "malformed single type sets error message");
+	free(errmsg);
+
+	rz_type_db_free(typedb);
+	mu_end;
+}
+
 int all_tests() {
+	mu_run_test(test_c_highlight);
+	mu_run_test(test_atomic_is_void_typedef);
+	mu_run_test(test_type_parser_leaks_and_errors);
+	mu_run_test(test_type_format_to_c_declaration_struct);
+	mu_run_test(test_type_format_to_c_declaration_union);
+	mu_run_test(test_type_format_to_c_declaration_pointers_and_strings);
+	mu_run_test(test_type_format_to_c_declaration_array);
+	mu_run_test(test_type_format_to_c_declaration_invalid);
+	mu_run_test(test_type_format_to_c_declaration_registers_base_type);
+	mu_run_test(test_typedef_parse_error_and_multi_declarator);
 	mu_run_test(test_types_get_base_type_struct);
 	mu_run_test(test_types_get_base_type_union);
 	mu_run_test(test_types_get_base_type_enum);
@@ -1864,10 +2461,14 @@ int all_tests() {
 	mu_run_test(test_type_as_string);
 	mu_run_test(test_type_as_pretty_string);
 	mu_run_test(test_enum_types);
+	mu_run_test(test_enum_get_bitfield);
+	mu_run_test(test_enum_underlying_type);
 	mu_run_test(test_const_types);
 	mu_run_test(test_array_types);
+	mu_run_test(test_single_typedef_aliases);
 	mu_run_test(test_struct_func_types);
 	mu_run_test(test_struct_array_types);
+	mu_run_test(test_struct_union_bitfield);
 	mu_run_test(test_struct_identifier_without_specifier);
 	mu_run_test(test_union_identifier_without_specifier);
 	mu_run_test(test_edit_types);
@@ -1883,6 +2484,7 @@ int all_tests() {
 	mu_run_test(test_offset_by_path_struct);
 	mu_run_test(test_offset_by_path_array);
 	mu_run_test(test_callable_unspecified_parameters);
+	mu_run_test(test_callable_as_string_with_suffix);
 	return tests_passed != tests_run;
 }
 

@@ -6,160 +6,266 @@
 #include <rz_util.h>
 #include <rz_lib.h>
 #include <rz_bin.h>
-#include "omf/omf.h"
+#include "omf/omf96.h"
+#include "omf/omf51.h"
+#include "omf/omf166.h"
+#include "omf/omf_common.h"
 
-static bool load_buffer(RzBinFile *bf, RzBinObject *obj, RzBuffer *b, Sdb *sdb) {
+static bool load_buffer(RZ_UNUSED RzBinFile *bf, RzBinObject *obj, RzBuffer *b, RZ_UNUSED Sdb *sdb) {
+	if (!obj) {
+		return false;
+	}
 	ut64 size;
 	const ut8 *buf = rz_buf_data(b, &size);
-	rz_return_val_if_fail(buf, false);
-	obj->bin_obj = rz_bin_internal_omf_load(buf, size);
-	return obj->bin_obj;
+	if (!buf) {
+		return false;
+	}
+
+	rz_bin_omf_base_obj *base_obj = (rz_bin_omf_base_obj *)RZ_NEW0(rz_bin_omf_base_obj);
+	if (!base_obj) {
+		return false;
+	}
+
+	const OMF_FILE_TARGET_TYPE omf_type = check_omf_type(b);
+	switch (omf_type) {
+	case OMF_FILE_TARGET_C166:
+		base_obj->target_obj = (rz_bin_omf166_obj *)RZ_NEW0(rz_bin_omf166_obj);
+		if (!base_obj->target_obj) {
+			RZ_FREE(base_obj);
+			return false;
+		}
+		base_obj->init_internal_storage = rz_bin_format_omf166_init_internal_storage;
+		base_obj->is_valid_omf_type = is_valid_omf166_type;
+		base_obj->load_omf_content = rz_bin_format_omf166_load_content;
+		base_obj->get_bits = rz_bin_omf166_get_bits;
+		base_obj->omf_structure = omf166_structure;
+		base_obj->free_all_omf_obj = rz_bin_free_all_omf166_obj;
+		base_obj->post_init = rz_bin_format_omf166_post_init;
+		base_obj->sections = omf166_sections;
+		base_obj->maps = omf166_maps;
+		base_obj->symbols = omf166_symbols;
+		base_obj->get_entry = rz_bin_omf166_get_entry;
+		base_obj->max_record_size = omf166_max_record_size;
+		base_obj->info = omf166_info;
+		base_obj->baddr = omf166_baddr;
+		break;
+	case OMF_FILE_TARGET_51:
+		base_obj->target_obj = (rz_bin_omf51_obj *)RZ_NEW0(rz_bin_omf51_obj);
+		if (!base_obj->target_obj) {
+			RZ_FREE(base_obj);
+			return false;
+		}
+		base_obj->init_internal_storage = rz_bin_format_omf51_init_internal_storage;
+		base_obj->get_bits = rz_bin_omf51_get_bits;
+		base_obj->load_omf_content = rz_bin_format_omf51_load_content;
+		base_obj->is_valid_omf_type = is_valid_omf51_type;
+		base_obj->omf_structure = NULL;
+		base_obj->free_all_omf_obj = rz_bin_free_all_omf51_obj;
+		base_obj->post_init = rz_bin_format_omf51_post_init;
+		base_obj->sections = omf51_sections;
+		base_obj->maps = omf51_maps;
+		base_obj->symbols = omf51_symbols;
+		base_obj->get_entry = rz_bin_omf51_get_entry;
+		base_obj->max_record_size = omf51_max_record_size;
+		base_obj->info = omf51_info;
+		base_obj->baddr = omf51_baddr;
+		break;
+	case OMF_FILE_TARGET_96:
+		base_obj->target_obj = (rz_bin_omf96_obj *)RZ_NEW0(rz_bin_omf96_obj);
+		if (!base_obj->target_obj) {
+			RZ_FREE(base_obj);
+			return false;
+		}
+		base_obj->init_internal_storage = rz_bin_format_omf96_init_internal_storage;
+		base_obj->get_bits = rz_bin_omf96_get_bits;
+		base_obj->load_omf_content = rz_bin_format_omf96_load_omf_content;
+		base_obj->is_valid_omf_type = omf_is_valid_omf96_type;
+		base_obj->omf_structure = omf96_structure;
+		base_obj->free_all_omf_obj = rz_bin_free_all_omf96_obj;
+		base_obj->post_init = rz_bin_format_omf96_post_init;
+		base_obj->sections = omf96_sections;
+		base_obj->maps = omf96_maps;
+		base_obj->symbols = omf96_symbols;
+		base_obj->get_entry = rz_bin_omf96_get_entry;
+		base_obj->max_record_size = omf96_max_record_size;
+		base_obj->info = omf96_info;
+		base_obj->baddr = omf96_baddr;
+		break;
+	default:
+		rz_warn_if_reached();
+		RZ_FREE(base_obj);
+		return false;
+	}
+
+	if (!base_obj->target_obj) {
+		RZ_FREE(base_obj);
+		return false;
+	}
+
+	if (!rz_bin_format_omf_load_all_records(base_obj, buf, size)) {
+		RZ_LOG_DEBUG("rz_bin_internal_omf_load error\n");
+		if (base_obj->free_all_omf_obj) {
+			base_obj->free_all_omf_obj(base_obj->target_obj);
+		}
+		RZ_FREE(base_obj);
+		return false;
+	}
+
+	obj->bin_obj = base_obj;
+	return true;
+}
+
+bool omf_load_buffer(RZ_UNUSED RzBinFile *bf, RzBinObject *obj, RzBuffer *buf, RZ_UNUSED Sdb *sdb) {
+	return load_buffer(bf, obj, buf, sdb);
 }
 
 static void destroy(RzBinFile *bf) {
-	rz_bin_free_all_omf_obj(bf->o->bin_obj);
-	bf->o->bin_obj = NULL;
+	if (!bf || !bf->o || !bf->o->bin_obj) {
+		return;
+	}
+	if (bf->o->lines) {
+		RzBinSourceLineInfo *lines = bf->o->lines;
+		const size_t sc = lines->samples_count;
+		for (size_t i = 0; i < sc; i++) {
+			RzBinSourceLineSample *sample = &lines->samples[i];
+			RZ_FREE(sample->file);
+		}
+		RZ_FREE(lines->samples);
+	}
+
+	const rz_bin_omf_base_obj *base_obj = bf->o->bin_obj;
+	if (base_obj->free_all_omf_obj) {
+		base_obj->free_all_omf_obj(base_obj->target_obj);
+	}
+	RZ_FREE(bf->o->bin_obj);
 }
 
 static bool check_buffer(RzBuffer *b) {
-	int i;
-	ut8 ch;
-	if (rz_buf_read_at(b, 0, &ch, 1) != 1) {
-		return false;
-	}
-	if (ch != 0x80 && ch != 0x82) {
-		return false;
-	}
-
-	ut16 rec_size;
-	if (!rz_buf_read_le16_at(b, 1, &rec_size)) {
-		return false;
-	}
-
-	ut8 str_size;
-	(void)rz_buf_read_at(b, 3, &str_size, 1);
-	ut64 length = rz_buf_size(b);
-	if (str_size + 2 != rec_size || length < rec_size + 3) {
-		return false;
-	}
-	// check that the string is ASCII
-	for (i = 4; i < str_size + 4; i++) {
-		if (rz_buf_read_at(b, i, &ch, 1) != 1) {
-			break;
-		}
-		if (ch > 0x7f) {
-			return false;
-		}
-	}
-	ut64 size;
-	const ut8 *buf = rz_buf_data(b, &size);
-	if (buf == NULL) {
-		// hackaround until we make this plugin not use RBuf.data
-		ut8 buf[1024] = { 0 };
-		rz_buf_read_at(b, 0, buf, sizeof(buf));
-		return rz_bin_checksum_omf_ok(buf, sizeof(buf));
-	}
-	rz_return_val_if_fail(buf, false);
-	return rz_bin_checksum_omf_ok(buf, length);
-}
-
-static ut64 baddr(RzBinFile *bf) {
-	return OMF_BASE_ADDR;
+	return omf_check_buffer(b);
 }
 
 static RzPVector /*<RzBinAddr *>*/ *entries(RzBinFile *bf) {
-	RzPVector *ret;
-	RzBinAddr *addr;
-
-	if (!(ret = rz_pvector_new(free))) {
+	const rz_bin_omf_base_obj *base_obj = bf->o->bin_obj;
+	if (!base_obj->get_entry) {
 		return NULL;
 	}
-	if (!(addr = RZ_NEW0(RzBinAddr))) {
-		rz_pvector_free(ret);
+	RzBinAddr *addr = base_obj->get_entry(base_obj->target_obj);
+	if (!addr) {
 		return NULL;
 	}
-	if (!rz_bin_omf_get_entry(bf->o->bin_obj, addr)) {
+	RzPVector *ret = rz_pvector_new(free);
+	if (!ret) {
 		RZ_FREE(addr);
-	} else {
-		rz_pvector_push(ret, addr);
+		return NULL;
 	}
+	rz_pvector_push(ret, addr);
 	return ret;
+}
+
+static RzPVector /*<RzBinMap *>*/ *maps(RzBinFile *bf) {
+	if (!bf || !bf->o || !bf->o->bin_obj) {
+		return NULL;
+	}
+
+	const rz_bin_omf_base_obj *base_obj = bf->o->bin_obj;
+	if (base_obj->maps) {
+		return base_obj->maps(base_obj->target_obj);
+	}
+	return NULL;
 }
 
 static RzPVector /*<RzBinSection *>*/ *sections(RzBinFile *bf) {
-	RzPVector *ret;
-	ut32 ct_omf_sect = 0;
-
 	if (!bf || !bf->o || !bf->o->bin_obj) {
 		return NULL;
 	}
-	rz_bin_omf_obj *obj = bf->o->bin_obj;
 
-	if (!(ret = rz_pvector_new(NULL))) {
-		return NULL;
+	const rz_bin_omf_base_obj *base_obj = bf->o->bin_obj;
+	if (base_obj->sections) {
+		return base_obj->sections(base_obj->target_obj);
 	}
-
-	while (ct_omf_sect < obj->nb_section) {
-		if (!rz_bin_omf_send_sections(ret,
-			    obj->sections[ct_omf_sect++], bf->o->bin_obj)) {
-			return ret;
-		}
-	}
-	return ret;
+	return NULL;
 }
 
 static RzPVector /*<RzBinSymbol *>*/ *symbols(RzBinFile *bf) {
-	RzPVector *ret;
-	RzBinSymbol *sym;
-	OMF_symbol *sym_omf;
-	int ct_sym = 0;
 	if (!bf || !bf->o || !bf->o->bin_obj) {
 		return NULL;
 	}
-	if (!(ret = rz_pvector_new((RzPVectorFree)rz_bin_symbol_free))) {
-		return NULL;
+	const rz_bin_omf_base_obj *base_obj = bf->o->bin_obj;
+	if (base_obj->symbols) {
+		return base_obj->symbols(base_obj->target_obj);
 	}
-
-	while (ct_sym < ((rz_bin_omf_obj *)bf->o->bin_obj)->nb_symbol) {
-		if (!(sym = RZ_NEW0(RzBinSymbol))) {
-			return ret;
-		}
-		sym_omf = ((rz_bin_omf_obj *)bf->o->bin_obj)->symbols[ct_sym++];
-		sym->name = rz_str_dup(sym_omf->name);
-		sym->forwarder = "NONE";
-		sym->paddr = rz_bin_omf_get_paddr_sym(bf->o->bin_obj, sym_omf);
-		sym->vaddr = rz_bin_omf_get_vaddr_sym(bf->o->bin_obj, sym_omf);
-		sym->ordinal = ct_sym;
-		sym->size = 0;
-		rz_pvector_push(ret, sym);
-	}
-	return ret;
+	return NULL;
 }
 
 static RzBinInfo *info(RzBinFile *bf) {
-	RzBinInfo *ret;
-
-	if (!(ret = RZ_NEW0(RzBinInfo))) {
+	if (!bf || !bf->o || !bf->o->bin_obj) {
 		return NULL;
 	}
-	ret->file = rz_str_dup(bf->file);
-	ret->bclass = rz_str_dup("OMF");
-	ret->rclass = rz_str_dup("omf");
-	// the "E" is here to made rva return the same value for 16 bit en 32 bits files
-	ret->type = rz_str_dup("E OMF (Relocatable Object Module Format)");
-	ret->os = rz_str_dup("any");
-	ret->machine = rz_str_dup("i386");
-	ret->arch = rz_str_dup("x86");
-	ret->big_endian = false;
-	ret->has_va = true;
-	ret->bits = rz_bin_omf_get_bits(bf->o->bin_obj);
-	ret->dbg_info = 0;
-	ret->has_nx = false;
-	return ret;
+	const rz_bin_omf_base_obj *base_obj = (const rz_bin_omf_base_obj *)bf->o->bin_obj;
+	if (base_obj->info) {
+		RzBinInfo *ret = base_obj->info(base_obj->target_obj);
+		ret->file = rz_str_dup(bf->file);
+		return ret;
+	}
+	return NULL;
 }
 
 static ut64 get_vaddr(RzBinFile *bf, ut64 baddr, ut64 paddr, ut64 vaddr) {
+	(void)bf;
+	(void)baddr;
+	(void)paddr;
 	return vaddr;
+}
+
+static RzStructuredData *omf_structure(RzBinFile *bf) {
+	if (!bf || !bf->o || !bf->o->bin_obj) {
+		return NULL;
+	}
+
+	const rz_bin_omf_base_obj *base_obj = bf->o->bin_obj;
+	if (base_obj->omf_structure) {
+		return base_obj->omf_structure(base_obj->target_obj);
+	}
+	return NULL;
+}
+
+static ut64 omf_baddr(RzBinFile *bf) {
+	const rz_bin_omf_base_obj *base_obj = bf->o->bin_obj;
+	if (base_obj->baddr) {
+		return base_obj->baddr(base_obj->target_obj);
+	}
+	return 0U;
+}
+
+static RzBinAddr *binsym(RzBinFile *bf, RzBinSpecialSymbol type) {
+	const rz_bin_omf_base_obj *base_obj = bf->o->bin_obj;
+	if (type == RZ_BIN_SPECIAL_SYMBOL_ENTRY) {
+		///< entrypoint is always RESET vector (base_addr)
+		RzBinAddr *ptr = RZ_NEW0(RzBinAddr);
+		if (!ptr) {
+			RZ_FREE(ptr);
+			return NULL;
+		}
+		ptr->type = RZ_BIN_SPECIAL_SYMBOL_ENTRY;
+		if (base_obj->baddr) {
+			ptr->vaddr = base_obj->baddr(base_obj->target_obj);
+		}
+		ptr->vaddr = 0U;
+		return ptr;
+	}
+	if (type == RZ_BIN_SPECIAL_SYMBOL_MAIN) {
+		if (!base_obj->get_entry) {
+			return NULL;
+		}
+
+		RzBinAddr *ptr = base_obj->get_entry(base_obj->target_obj);
+		if (!ptr) {
+			return NULL;
+		}
+		ptr->type = RZ_BIN_SPECIAL_SYMBOL_MAIN;
+		return ptr;
+	}
+	return NULL;
 }
 
 RzBinPlugin rz_bin_plugin_omf = {
@@ -170,13 +276,15 @@ RzBinPlugin rz_bin_plugin_omf = {
 	.load_buffer = &load_buffer,
 	.destroy = &destroy,
 	.check_buffer = &check_buffer,
-	.baddr = &baddr,
 	.entries = &entries,
-	.maps = &rz_bin_maps_of_file_sections,
+	.maps = &maps,
 	.sections = &sections,
+	.binsym = &binsym,
 	.symbols = &symbols,
 	.info = &info,
+	.bin_structure = &omf_structure,
 	.get_vaddr = &get_vaddr,
+	.baddr = &omf_baddr
 };
 
 #ifndef RZ_PLUGIN_INCORE

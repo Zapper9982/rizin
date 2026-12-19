@@ -96,6 +96,7 @@ static Sdb *get_sdb(RzBinFile *bf) {
 	sdb_num_set(kv, "nro_header.size", 0x70);
 	sdb_set(kv, "nro_header.format", "xxxxxxxxxxxx magic unk size unk2 text_offset text_size ro_offset ro_size data_offset data_size bss_size unk3");
 	sdb_ns_set(bf->sdb, "info", kv);
+	sdb_free(kv); // only decrefs, there is still a reference from bf->sdb above
 	return kv;
 }
 
@@ -203,6 +204,7 @@ static RzPVector /*<RzBinMap *>*/ *maps(RzBinFile *bf) {
 	return ret;
 
 maps_err:
+	free(map->name);
 	free(map);
 	return ret;
 }
@@ -231,7 +233,7 @@ static RzPVector /*<RzBinSection *>*/ *sections(RzBinFile *bf) {
 
 	ut32 mod0;
 	if (!rz_buf_read_le32_at(bf->buf, NRO_OFFSET_MODMEMOFF, &mod0)) {
-		free(ret);
+		rz_pvector_free(ret);
 		return NULL;
 	}
 
@@ -241,7 +243,8 @@ static RzPVector /*<RzBinSection *>*/ *sections(RzBinFile *bf) {
 		}
 		ut32 mod0sz;
 		if (!rz_buf_read_le32_at(bf->buf, mod0 + 4, &mod0sz)) {
-			free(ret);
+			free(ptr);
+			rz_pvector_free(ret);
 			return NULL;
 		}
 		ptr->name = rz_str_dup("mod0");
@@ -325,9 +328,12 @@ static RzBinInfo *info(RzBinFile *bf) {
 	ret->bits = 64;
 	ret->has_va = true;
 	ret->big_endian = false;
-	ret->dbg_info = 0;
-	ret->dbg_info = 0;
+	ret->dbg_info = RZ_BIN_DBG_STRIPPED;
 	return ret;
+}
+
+static void destroy(RzBinFile *bf) {
+	RZ_FREE(bf->o->bin_obj);
 }
 
 RzBinPlugin rz_bin_plugin_nro = {
@@ -336,6 +342,7 @@ RzBinPlugin rz_bin_plugin_nro = {
 	.license = "MIT",
 	.author = "pancake",
 	.load_buffer = &load_buffer,
+	.destroy = &destroy,
 	.check_buffer = &check_buffer,
 	.baddr = &baddr,
 	.binsym = &binsym,

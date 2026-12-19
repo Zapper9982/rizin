@@ -1,7 +1,7 @@
 project('rizin', 'c',
-  version: 'v0.9.0',
+  version: 'v0.10.0',
   license: 'LGPL-3.0-only',
-  meson_version: '>=0.57.0',
+  meson_version: '>=0.58.0',
   default_options: [
     'buildtype=debugoptimized',
     'b_vscrt=from_buildtype',
@@ -192,7 +192,10 @@ subproject_clean_error_msg = 'Subprojects are not updated. Please run `git clean
 
 # handle capstone dependency
 capstone_dep = dependency('capstone', version: '>=4.0.2', required: get_option('use_sys_capstone'), static: is_static_build)
-if not capstone_dep.found()
+use_system_capstone = capstone_dep.found()
+# Meson < 1.3 ignores a declared dependency's include directories in compiler checks.
+capstone_check_includes = []
+if not use_system_capstone
   capstone_version = get_option('use_capstone_version')
   if fs.is_file('subprojects/capstone-' + capstone_version + '.wrap')
     r = run_command(py3_exe, check_meson_subproject_py, 'capstone-' + capstone_version, check: false)
@@ -204,16 +207,86 @@ if not capstone_dep.found()
     error('Wrong capstone version selected. Please use one of the supported versions.')
   endif
   capstone_dep = capstone_proj.get_variable('capstone_dep')
+  capstone_check_includes = capstone_proj.get_variable('capstone_includes')
 else
+  if capstone_dep.version().version_compare('>=5') and capstone_dep.version().version_compare('<6')
+    capstone_dep = declare_dependency(
+      dependencies: [capstone_dep],
+      version: capstone_dep.version(),
+      compile_args: ['-DCAPSTONE_NO_DEPRECATION_WARNING'],
+    )
+  endif
   # Package managers CS version has no meta programming macros for AArch64 -> ARM64 renaming
   # (because it is outdated).
   # With this define we includeour copy of those macros.
   add_project_arguments(['-DUSE_SYS_CAPSTONE'], language: 'c')
 endif
 
+capstone_headers = capstone_dep.partial_dependency(includes: true, compile_args: true)
+has_capstone_hppa = cc.has_header_symbol('capstone/capstone.h', 'CS_ARCH_HPPA',
+  dependencies: capstone_headers,
+  include_directories: capstone_check_includes,
+)
+if has_capstone_hppa and cc.has_header_symbol('capstone/capstone.h', 'HPPA_INS_MFDIAG',
+  dependencies: capstone_headers,
+  include_directories: capstone_check_includes,
+)
+  add_project_arguments(['-DRZ_CAPSTONE_HAS_HPPA_DIAG'], language: 'c')
+endif
+
+has_capstone_m68k_cpu32 = cc.compiles('''
+#include <capstone/capstone.h>
+int main(void) {
+	cs_mode mode = CS_MODE_M68K_CPU32;
+	return mode == 0;
+}
+''',
+  dependencies: capstone_headers,
+  include_directories: capstone_check_includes,
+  name: 'Capstone has M68K CPU32 mode'
+)
+if has_capstone_m68k_cpu32
+  add_project_arguments(['-DRZ_CAPSTONE_HAS_M68K_CPU32'], language: 'c')
+endif
+
+has_capstone_m68k_coldfire = cc.compiles('''
+#include <capstone/capstone.h>
+int main(void) {
+	cs_mode mode = CS_MODE_M68K_COLDFIRE | CS_MODE_M68K_CFV1 | CS_MODE_M68K_CFV2 | CS_MODE_M68K_CFV3 | CS_MODE_M68K_CFV4 | CS_MODE_M68K_CFV4E | CS_MODE_M68K_CFV5;
+	return mode == 0;
+}
+''',
+  dependencies: capstone_headers,
+  include_directories: capstone_check_includes,
+  name: 'Capstone has M68K ColdFire modes'
+)
+if has_capstone_m68k_coldfire
+  add_project_arguments(['-DRZ_CAPSTONE_HAS_M68K_COLDFIRE'], language: 'c')
+endif
+
+has_capstone_m68k_fp_formats = cc.compiles('''
+#include <capstone/capstone.h>
+#include <capstone/m68k.h>
+int main(void) {
+	m68k_op_fp_extended extended = { 0 };
+	m68k_op_fp_packed packed = { 0 };
+	m68k_op_type extended_type = M68K_OP_FP_EXTENDED;
+	m68k_op_type packed_type = M68K_OP_FP_PACKED;
+	m68k_fpu_size packed_size = M68K_FPU_SIZE_PACKED;
+	return extended.sign_exp + packed.header + extended_type + packed_type + packed_size;
+}
+''',
+  dependencies: capstone_headers,
+  include_directories: capstone_check_includes,
+  name: 'Capstone has M68K extended and packed FP operand formats'
+)
+if has_capstone_m68k_fp_formats
+  add_project_arguments(['-DRZ_CAPSTONE_HAS_M68K_FP_FORMATS'], language: 'c')
+endif
+
 # Handle PCRE2
 cpu_jit_supported = [ 'aarch64', 'arm', 'mips', 'mips64', 'ppc', 'ppc64', 'riscv32', 'riscv64', 's390x', 'x86', 'x86_64' ]
-pcre2_jit_supported = target_machine.cpu_family() in cpu_jit_supported and cc.get_id() != 'tcc' and target_machine.system() != 'darwin'
+pcre2_jit_supported = target_machine.cpu_family() in cpu_jit_supported and cc.get_id() != 'tcc' and target_machine.system() not in ['darwin', 'serenity']
 if pcre2_jit_supported
   add_project_arguments(['-DSUPPORTS_PCRE2_JIT'], language: 'c')
 endif
@@ -260,7 +333,7 @@ zydis_dep = disabler()
 if sys_zydis_opt.enabled() or sys_zydis_opt.auto()
   zydis_dep = dependency('zydis', required: false, static: is_static_build)
   if not zydis_dep.found()
-    zydis_dep = cc.find_library('zydis', required: sys_zydis_opt, static: is_static_build)
+    zydis_dep = cc.find_library('Zydis', required: sys_zydis_opt, static: is_static_build)
   endif
 endif
 if (sys_zydis_opt.auto() and not zydis_dep.found()) or sys_zydis_opt.disabled()
@@ -308,18 +381,10 @@ if r.returncode() == 1 and get_option('subprojects_check')
   error(subproject_clean_error_msg)
 endif
 
-libdemangle_options = [
-  'default_library=static',
-  'use_swift_demangler=false',
-]
-if get_option('use_gpl')
-  libdemangle_options += 'use_gpl=true'
-else
-  libdemangle_options += 'use_gpl=false'
-endif
-
-libdemangle_proj = subproject('libdemangle', default_options: libdemangle_options)
+libdemangle_proj = subproject('libdemangle', default_options: ['default_library=static'])
 libdemangle_dep = libdemangle_proj.get_variable('libdemangle_dep')
+
+blake2_dep = dependency('libblake2', fallback: ['blake2', 'libblake2_dep'])
 
 # handle blake3 algo
 blake3_dep = dependency('libblake3', required: get_option('use_sys_blake3'), static: is_static_build)
@@ -399,7 +464,7 @@ foreach it : ccs
   if not it_cc.has_function('clock_gettime', prefix: '#include <time.h>') and it_cc.has_header_symbol('features.h', '__GLIBC__')
     it_lrt = it_cc.find_library('rt', required: true, static: is_static_build)
   endif
-  have_lrt = not ['windows', 'darwin', 'openbsd', 'android', 'haiku'].contains(it_machine.system())
+  have_lrt = not ['windows', 'darwin', 'openbsd', 'android', 'haiku', 'serenity'].contains(it_machine.system())
   if have_lrt and not it_lrt.found()
     it_lrt = it_cc.find_library('rt', required: true, static: is_static_build)
   endif
@@ -427,7 +492,6 @@ foreach it : ccs
   it_userconf.set('INCLUDEDIR', rizin_incdir)
   it_userconf.set('DATADIR_RZ', rizin_datdir_rz)
   is_ppc = it_machine.cpu_family() == 'ppc' or it_machine.cpu_family() == 'ppc64'
-  it_userconf.set10('HAVE_JEMALLOC', it_machine.system() != 'windows' and (it_machine.system() != 'darwin' or not is_ppc))
   it_userconf.set('DATADIR', rizin_datdir)
   it_userconf.set('WWWROOT', rizin_wwwroot)
   it_userconf.set('SDB', rizin_sdb)
@@ -438,7 +502,14 @@ foreach it : ccs
   it_userconf.set('HUD', rizin_hud)
   it_userconf.set('PLUGINS', rizin_plugins)
   it_userconf.set('BINDINGS', rizin_bindings)
-  it_userconf.set10('HAVE_OPENSSL', sys_openssl.found())
+  if sys_openssl.found()
+    it_userconf.set10('HAVE_OPENSSL', true)
+    ok = it_cc.has_function('EVP_sm3', prefix: '#include <openssl/evp.h>', dependencies: [sys_openssl])
+    it_userconf.set10('HAVE_OPENSSL_SM3', ok)
+  else
+    it_userconf.set10('HAVE_OPENSSL', false)
+    it_userconf.set10('HAVE_OPENSSL_SM3', false)
+  endif
   it_userconf.set10('WANT_DYLINK', true)
   it_userconf.set10('HAVE_PTRACE', have_ptrace)
   it_userconf.set10('USE_PTRACE_WRAP', use_ptrace_wrap)
@@ -459,6 +530,32 @@ foreach it : ccs
   if it_machine.system() == 'freebsd' or it_machine.system() == 'dragonfly'
     add_project_link_arguments('-Wl,--unresolved-symbols,ignore-in-object-files', language: 'c', native: it_native)
     add_project_link_arguments('-Wl,--allow-shlib-undefined', language: 'c', native: it_native)
+  endif
+
+  # Old GNU ld (binutils 2.22, shipped with Debian Wheezy) combined with the
+  # --as-needed flag that Meson passes by default drops shared libraries that
+  # are needed only indirectly -- through another shared library -- rather than
+  # directly by the linked object files. It then (defaulting to
+  # --no-copy-dt-needed-entries) also refuses to resolve the symbol through the
+  # dropped library's own DT_NEEDED entry. Linking the rizin tools against the
+  # rizin shared libraries therefore fails with:
+  #   librz_main.so.0.9.0: undefined reference to symbol 'rz_buf_size'
+  #   librz_util.so.0.9.0: could not read symbols: Invalid operation
+  # even though librz_util, which defines the symbol, is already on the link
+  # line. Disable --as-needed for these old linkers so the indirectly-needed
+  # libraries stay on the link line and resolve directly; newer linkers handle
+  # this correctly on their own and keep the optimisation.
+  if it_cc.get_linker_id() == 'ld.bfd'
+    ld_bin = find_program('ld', required: false, native: it_native)
+    if ld_bin.found()
+      ld_version_raw = run_command(ld_bin, '--version', check: false).stdout()
+      if ld_version_raw != ''
+        ld_version = ld_version_raw.split('\n')[0].split(' ')[-1].strip()
+        if ld_version.version_compare('<2.31')
+          add_project_link_arguments('-Wl,--no-as-needed', language: 'c', native: it_native)
+        endif
+      endif
+    endif
   endif
 
   if it_machine.system() == 'darwin'
@@ -517,6 +614,7 @@ foreach it : ccs
       ['__builtin_bswap64', '', []],
       ['__builtin_clzll', '', []],
       ['__builtin_ctzll', '', []],
+      ['__builtin_expect', '', []],
       ['posix_memalign', '#include <stdlib.h>', []],
       ['_aligned_malloc', '#include <malloc.h>', []],
     ]
@@ -524,6 +622,19 @@ foreach it : ccs
     ok = it_cc.has_function(func, prefix: item[1], dependencies: item[2])
     it_userconf.set10('HAVE_@0@'.format(func.to_upper()), ok)
   endforeach
+
+  # Try to compile a basic SSE2 code snippet to discover if SSE2 is supported for the target arch
+  sse2_compiler_flag = it_cc.get_id() == 'msvc' ? '/arch:SSE2' : '-msse2'
+  sse2_code = '''#include <emmintrin.h>
+    int main (int argc, char *argv[]) { __m128i v = _mm_set_epi32(2, 3, 0, 1); return 0; }
+  '''
+  has_sse2 = it_cc.compiles(sse2_code, args : [sse2_compiler_flag], name: 'SSE2 code snippet')
+  it_userconf.set10('HAVE_SSE2', has_sse2)
+
+  # Enable SSE2 compiler support since it may not be enabled by default
+  if has_sse2 and it_machine.cpu_family() in ['x86', 'x86_64']
+    add_project_arguments([sse2_compiler_flag], language: 'c', native: it_native)
+  endif
 
   foreach item : [
       ['linux/ashmem.h', '', []],
@@ -652,8 +763,48 @@ if r.returncode() == 1 and get_option('subprojects_check')
   error(subproject_clean_error_msg)
 endif
 
-softfloat_dep = dependency('softfloat', required: get_option('use_sys_softfloat'), static: is_static_build)
-if not softfloat_dep.found()
+use_sys_softfloat = get_option('use_sys_softfloat')
+# Keep the system probes method-specific so a rejected system dependency does
+# not occupy the generic name overridden by the bundled subproject.
+softfloat_probe_required = use_sys_softfloat.disabled() ? use_sys_softfloat : false
+softfloat_dep = dependency('softfloat', required: softfloat_probe_required, static: is_static_build, method: 'pkg-config')
+if not softfloat_dep.found() and not use_sys_softfloat.disabled() and host_machine.system() in ['darwin', 'ios', 'tvos', 'visionos', 'watchos']
+  softfloat_dep = dependency('softfloat', required: false, static: is_static_build, method: 'extraframework')
+endif
+if not softfloat_dep.found() and not use_sys_softfloat.disabled()
+  softfloat_dep = dependency('softfloat', required: use_sys_softfloat, static: is_static_build, method: 'cmake')
+endif
+use_bundled_softfloat = not softfloat_dep.found()
+if softfloat_dep.found()
+  softfloat_tls_probe = '''
+    #include <stdint.h>
+    #include <softfloat.h>
+    #if defined(_MSC_VER)
+    #define RZ_SOFTFLOAT_THREAD_LOCAL __declspec(thread)
+    #else
+    #define RZ_SOFTFLOAT_THREAD_LOCAL __thread
+    #endif
+    /* Fails to compile unless <softfloat.h> itself declares the mutable state
+     * as thread-local, and fails to link unless the library definitions agree
+     * with those declarations. */
+    extern RZ_SOFTFLOAT_THREAD_LOCAL uint_fast8_t softfloat_detectTininess;
+    extern RZ_SOFTFLOAT_THREAD_LOCAL uint_fast8_t softfloat_roundingMode;
+    extern RZ_SOFTFLOAT_THREAD_LOCAL uint_fast8_t softfloat_exceptionFlags;
+    extern RZ_SOFTFLOAT_THREAD_LOCAL uint_fast8_t extF80_roundingPrecision;
+    int main(void) {
+      return softfloat_detectTininess + softfloat_roundingMode +
+        softfloat_exceptionFlags + extF80_roundingPrecision;
+    }
+  '''
+  if not cc.links(softfloat_tls_probe, dependencies: softfloat_dep, name: 'system SoftFloat has thread-local state')
+    if use_sys_softfloat.enabled()
+      error('System SoftFloat must define its mutable state as thread-local')
+    endif
+    warning('System SoftFloat does not provide thread-local state; using the bundled dependency')
+    use_bundled_softfloat = true
+  endif
+endif
+if use_bundled_softfloat
   softfloat_proj = subproject('softfloat', default_options: ['default_library=static'])
   softfloat_dep = softfloat_proj.get_variable('softfloat_dep')
 endif
@@ -680,6 +831,13 @@ if not libzip_dep.found()
   libzip_dep = libzip_proj.get_variable('libzip_dep')
 endif
 
+if host_machine.system() == 'serenity' and libzip_dep.found()
+  zlib_dep = dependency('zlib', required: true, static: is_static_build)
+  libzip_dep = declare_dependency(
+    dependencies: [libzip_dep, zlib_dep]
+  )
+endif
+
 # handle zstd dependency
 r = run_command(py3_exe, check_meson_subproject_py, 'zstd', check: false)
 if r.returncode() == 1 and get_option('subprojects_check')
@@ -696,15 +854,6 @@ if not libzstd_dep.found()
   meson.override_dependency('zstd', libzstd_dep)
 endif
 
-# handle mpc dependency
-r = run_command(py3_exe, check_meson_subproject_py, 'mpc', check: false)
-if r.returncode() == 1 and get_option('subprojects_check')
-  error(subproject_clean_error_msg)
-endif
-
-mpc_proj = subproject('mpc', default_options: ['default_library=static'])
-mpc_dep = mpc_proj.get_variable('mpc_dep')
-
 # handle yxml dependency
 r = run_command(py3_exe, check_meson_subproject_py, 'yxml', check: false)
 if r.returncode() == 1 and get_option('subprojects_check')
@@ -713,6 +862,10 @@ endif
 
 yxml_proj = subproject('yxml', default_options: ['default_library=static'])
 yxml_dep = yxml_proj.get_variable('yxml_dep')
+
+# handle rzheap dependency
+rzheap_proj = subproject('rzheap', default_options: ['default_library=static'])
+rzheap_dep = rzheap_proj.get_variable('rzheap_dep')
 
 use_rpath = false
 use_rpath_absolute = false
@@ -807,6 +960,7 @@ endif
 
 subdir('test')
 subdir('examples')
+subdir('doc')
 
 
 install_data(
@@ -851,7 +1005,8 @@ summary({
   'System xxhash library': xxhash_dep.found() and xxhash_dep.type_name() != 'internal',
   'System libmspack library': libmspack_dep.found() and libmspack_dep.type_name() != 'internal',
   'System openssl library': sys_openssl.found() and sys_openssl.type_name() != 'internal',
-  'System capstone library': capstone_dep.found() and capstone_dep.type_name() != 'internal',
+  'System openssl has SM3': userconf.get('HAVE_OPENSSL_SM3', 0) != 0,
+  'System capstone library': use_system_capstone,
   'System zydis library': zydis_dep.found() and zydis_dep.type_name() != 'internal',
   'System tree-sitter library': tree_sitter_dep.found() and tree_sitter_dep.type_name() != 'internal',
   'System lz4 library': lz4_dep.found() and lz4_dep.type_name() != 'internal',
@@ -861,6 +1016,7 @@ summary({
   'System zstd library': libzstd_dep.found() and libzstd_dep.type_name() != 'internal',
   'System zip library': libzip_dep.found() and libzip_dep.type_name() != 'internal',
   'System blake3 library': blake3_dep.found() and blake3_dep.type_name() != 'internal',
+  'System blake2 library': blake2_dep.found() and blake2_dep.type_name() != 'internal',
   'Use ptrace-wrap': use_ptrace_wrap,
   'Use RPATH': rpath_summary,
 }, section: 'Configuration', bool_yn: true)

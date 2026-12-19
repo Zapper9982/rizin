@@ -109,7 +109,7 @@ RZ_API void sdb_copy(Sdb *src, Sdb *dst);
 
 RZ_API bool sdb_stats(Sdb *s, ut32 *disk, ut32 *mem);
 
-typedef bool (*SdbForeachCallback)(void *user, const SdbKv *kv);
+typedef SdbHtForeachCallback SdbForeachCallback;
 RZ_API bool sdb_foreach(RZ_NONNULL Sdb *s, RZ_NONNULL SdbForeachCallback cb, RZ_NULLABLE void *user);
 RZ_API RZ_OWN RzPVector /*<SdbKv *>*/ *sdb_get_items(RZ_NONNULL Sdb *s, bool sorted);
 RZ_API RZ_OWN RzPVector /*<SdbKv *>*/ *sdb_get_items_filter(RZ_NONNULL Sdb *s, RZ_NONNULL SdbForeachCallback filter, RZ_NULLABLE void *user, bool sorted);
@@ -200,7 +200,7 @@ RZ_API const char *sdb_itoca(ut64 n);
 
 /* locking */
 RZ_API bool sdb_lock(const char *s);
-RZ_API RZ_OWN char *sdb_lock_file(const char *f);
+RZ_API RZ_OWN char *sdb_lock_file(RZ_NULLABLE const char *f);
 RZ_API void sdb_unlock(const char *s);
 RZ_API bool sdb_unlink(Sdb *s);
 RZ_API int sdb_lock_wait(RZ_UNUSED const char *s);

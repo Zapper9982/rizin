@@ -1,5 +1,4 @@
 debug_plugins_list = [
-  'bf',
   'bochs',
   'dmp',
   'gdb',
@@ -33,10 +32,8 @@ rz_debug_sources = [
   'serialize_debug.c',
   'snap.c',
   'trace.c',
-  'p/bfvm.c',
   'p/common_windows.c',
   'p/common_winkd.c',
-  'p/debug_bf.c',
   'p/debug_bochs.c',
   'p/debug_dmp.c',
   'p/debug_gdb.c',
@@ -85,7 +82,7 @@ if has_debugger
     rz_debug_sources += ['p/native/linux/linux_debug.c']
   endif
   if host_machine.system() == 'linux'
-    if host_machine.cpu_family() == 'x86' or host_machine.cpu_family() == 'x86_64' or host_machine.cpu_family() == 'arm' or host_machine.cpu_family() == 'aarch64'
+    if host_machine.cpu_family() == 'x86' or host_machine.cpu_family() == 'x86_64' or host_machine.cpu_family() == 'arm' or host_machine.cpu_family() == 'aarch64' or host_machine.cpu_family() == 'riscv64' or host_machine.cpu_family() == 'riscv32'
       rz_debug_sources += ['p/native/linux/linux_coredump.c']
     endif
   endif
@@ -104,6 +101,12 @@ if has_debugger
       rz_debug_sources += ['p/native/linux_mips32.c']
     elif host_machine.cpu_family() == 'mips64'
       rz_debug_sources += ['p/native/linux_mips64.c']
+    elif host_machine.cpu_family() == 'riscv64'
+      rz_debug_sources += ['p/native/linux_riscv64.c']
+    elif host_machine.cpu_family() == 'riscv32'
+      rz_debug_sources += ['p/native/linux_riscv32.c']
+    elif host_machine.cpu_family() == 'alpha'
+      rz_debug_sources += ['p/native/linux_alpha.c']
     else
       rz_debug_sources += ['p/native/linux_other.c']
     endif

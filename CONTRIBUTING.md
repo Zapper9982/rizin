@@ -26,6 +26,12 @@ try to keep the codebase consistent and clean.
 * Submit the Pull Request(PR) on Github.
 * When relevant, write a test in [test/](test).
 
+> [!IMPORTANT]
+> AI tools must not be used to fix issues labelled `good first issue`.
+> These issues are generally not urgent, and are intended to be learning opportunities for new contributors to get familiar with the codebase.
+> Whether you are a newcomer or not, fully automating the process of fixing this issue squanders the learning opportunity and doesn't add much value to the project.
+> **Using AI tools to fix issues labelled as "good first issues" is forbidden**.
+
 ## Requirements for new contributors
 
 Due to the high number of AI-generated contributions,
@@ -51,6 +57,13 @@ and mark it "Ready for review" once it meets the requirement.
 > [!IMPORTANT]
 > If this requirement is not met, we won't review the PR and will close it
 > if there are no visible attempts to meet it.
+
+## Merge queue
+
+For branches that require a merge queue, maintainers add approved pull requests
+to the queue. Before merging, GitHub runs the required checks on a temporary
+merge-group commit containing the latest target branch and earlier queued pull
+requests.
 
 ## Rebasing onto updated dev
 

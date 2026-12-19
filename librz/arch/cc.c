@@ -4,7 +4,8 @@
 
 /* Universal calling convention implementation based on sdb */
 
-#include <rz_analysis.h>
+#include "analysis_private.h"
+
 #define DB analysis->sdb_cc
 
 #define cc_sdb_unsetf(x, ...) \
@@ -34,6 +35,12 @@ RZ_API void rz_analysis_cc_del(RzAnalysis *analysis, const char *name) {
 	cc_sdb_unsetf(DB, "cc.%s.error", name);
 }
 
+/**
+ * \brief Define a calling convention from a return register, name and argument list.
+ *
+ * The expression has the form "ret name(arg0, arg1, stack)". The optional stack
+ * entry is a fallback for arguments without a register; an empty list has none.
+ */
 RZ_API bool rz_analysis_cc_set(RzAnalysis *analysis, const char *expr) {
 	rz_return_val_if_fail(analysis && expr, false);
 	char *e = rz_str_dup(expr);
@@ -52,7 +59,7 @@ RZ_API bool rz_analysis_cc_set(RzAnalysis *analysis, const char *expr) {
 		return false;
 	}
 	*end++ = 0;
-	rz_str_trim(p);
+	rz_str_trim(args);
 	rz_str_trim(e);
 	char *ccname = strchr(e, ' ');
 	if (ccname) {
@@ -66,7 +73,7 @@ RZ_API bool rz_analysis_cc_set(RzAnalysis *analysis, const char *expr) {
 	sdb_set(DB, ccname, "cc");
 	cc_sdb_setf(DB, e, "cc.%s.ret", ccname);
 
-	RzList *ccArgs = rz_str_split_list(args, ",", 0);
+	RzList *ccArgs = RZ_STR_ISEMPTY(args) ? NULL : rz_str_split_list(args, ",", 0);
 	RzListIter *iter;
 	const char *arg;
 	int n = 0;
@@ -270,7 +277,7 @@ static bool filter_cc(void *user, const SdbKv *kv) {
 }
 
 RZ_API RzList /*<char *>*/ *rz_analysis_calling_conventions(RzAnalysis *analysis) {
-	RzList *ccl = rz_list_new();
+	RzList *ccl = rz_list_newf(free);
 	void **iter;
 	RzPVector *items = sdb_get_items_filter(analysis->sdb_cc, filter_cc, NULL, true);
 	rz_pvector_foreach (items, iter) {

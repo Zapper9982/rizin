@@ -1,46 +1,94 @@
 ### winsock2.h ###
 
-LPWSAQUERYSETA=type
-type.LPWSAQUERYSETA=p
+hostent=struct
+struct.hostent=h_name,h_aliases,h_addrtype,h_length,h_addr_list
+struct.hostent.h_name=LPSTR,0,0
+struct.hostent.h_aliases=PVOID,4,0
+struct.hostent.h_addrtype=SHORT,8,0
+struct.hostent.h_length=SHORT,10,0
+struct.hostent.h_addr_list=PVOID,12,0
 
-LPWSASERVICECLASSINFOW=type
-type.LPWSASERVICECLASSINFOW=p
+HOSTENT=typedef
+typedef.HOSTENT=struct hostent
 
-LPWSACOMPLETION=type
-type.LPWSACOMPLETION=p
+PHOSTENT=typedef
+typedef.PHOSTENT=struct hostent *
 
-LPWSAQUERYSETW=type
-type.LPWSAQUERYSETW=p
+LPHOSTENT=typedef
+typedef.LPHOSTENT=struct hostent *
 
-LPWSANAMESPACE_INFOEXA=type
-type.LPWSANAMESPACE_INFOEXA=p
+protoent=struct
+struct.protoent=p_name,p_aliases,p_proto
+struct.protoent.p_name=LPSTR,0,0
+struct.protoent.p_aliases=PVOID,4,0
+struct.protoent.p_proto=SHORT,8,0
 
-LPWSANETWORKEVENTS=type
-type.LPWSANETWORKEVENTS=p
+PROTOENT=typedef
+typedef.PROTOENT=struct protoent
 
-LPWSASERVICECLASSINFOA=type
-type.LPWSASERVICECLASSINFOA=p
+PPROTOENT=typedef
+typedef.PPROTOENT=struct protoent *
 
-LPWSANAMESPACE_INFOA=type
-type.LPWSANAMESPACE_INFOA=p
+LPPROTOENT=typedef
+typedef.LPPROTOENT=struct protoent *
 
-LPWSAPOLLFD=type
-type.LPWSAPOLLFD=p
+servent=struct
+struct.servent=s_name,s_aliases,s_port,s_proto
+struct.servent.s_name=LPSTR,0,0
+struct.servent.s_aliases=PVOID,4,0
+struct.servent.s_port=SHORT,8,0
+struct.servent.s_proto=LPSTR,12,0
 
-LPWSANAMESPACE_INFOW=type
-type.LPWSANAMESPACE_INFOW=p
+SERVENT=typedef
+typedef.SERVENT=struct servent
 
-LPWSAPROTOCOL_INFOA=type
-type.LPWSAPROTOCOL_INFOA=p
+PSERVENT=typedef
+typedef.PSERVENT=struct servent *
 
-LPWSAOVERLAPPED=type
-type.LPWSAOVERLAPPED=p
+LPSERVENT=typedef
+typedef.LPSERVENT=struct servent *
 
-LPWSAPROTOCOL_INFOW=type
-type.LPWSAPROTOCOL_INFOW=p
+LPWSAQUERYSETA=typedef
+typedef.LPWSAQUERYSETA=void *
 
-LPWSANAMESPACE_INFOEXW=type
-type.LPWSANAMESPACE_INFOEXW=p
+LPWSASERVICECLASSINFOW=typedef
+typedef.LPWSASERVICECLASSINFOW=void *
 
-LPWSADATA=type
-type.LPWSADATA=p
+LPWSACOMPLETION=typedef
+typedef.LPWSACOMPLETION=void *
+
+LPWSAQUERYSETW=typedef
+typedef.LPWSAQUERYSETW=void *
+
+LPWSANAMESPACE_INFOEXA=typedef
+typedef.LPWSANAMESPACE_INFOEXA=void *
+
+LPWSANETWORKEVENTS=typedef
+typedef.LPWSANETWORKEVENTS=void *
+
+LPWSASERVICECLASSINFOA=typedef
+typedef.LPWSASERVICECLASSINFOA=void *
+
+LPWSANAMESPACE_INFOA=typedef
+typedef.LPWSANAMESPACE_INFOA=void *
+
+LPWSAPOLLFD=typedef
+typedef.LPWSAPOLLFD=void *
+
+LPWSANAMESPACE_INFOW=typedef
+typedef.LPWSANAMESPACE_INFOW=void *
+
+LPWSAPROTOCOL_INFOA=typedef
+typedef.LPWSAPROTOCOL_INFOA=void *
+
+LPWSAOVERLAPPED=typedef
+typedef.LPWSAOVERLAPPED=void *
+
+LPWSAPROTOCOL_INFOW=typedef
+typedef.LPWSAPROTOCOL_INFOW=void *
+
+LPWSANAMESPACE_INFOEXW=typedef
+typedef.LPWSANAMESPACE_INFOEXW=void *
+
+LPWSADATA=typedef
+typedef.LPWSADATA=void *

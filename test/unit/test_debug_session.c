@@ -185,9 +185,11 @@ static bool test_session_load(void) {
 		RzListIter *actual_snaps_iter = rz_list_iterator(chkpt->snaps);
 		RzListIter *expected_snaps_iter = rz_list_iterator(ref_chkpt->snaps);
 		while (actual_snaps_iter && expected_snaps_iter) {
-			RzDebugSnap *actual_snap = rz_list_iter_get(actual_snaps_iter);
-			RzDebugSnap *expected_snap = rz_list_iter_get(expected_snaps_iter);
+			RzDebugSnap *actual_snap = rz_list_val(actual_snaps_iter);
+			RzDebugSnap *expected_snap = rz_list_val(expected_snaps_iter);
 			snap_eq(actual_snap, expected_snap);
+			actual_snaps_iter = rz_list_next(actual_snaps_iter);
+			expected_snaps_iter = rz_list_next(expected_snaps_iter);
 		}
 	}
 
@@ -197,9 +199,42 @@ static bool test_session_load(void) {
 	mu_end;
 }
 
+static bool test_session_load_malformed(void) {
+	// A crafted/corrupted session must not overflow the heap when the
+	// base64 register/snapshot payload is invalid or shorter than the
+	// declared size. Previously this caused heap-buffer-overflows in
+	// deserialize_checkpoints_cb() and _set_initial_registers().
+	RzDebugSession *s = rz_debug_session_new();
+	Sdb *db = sdb_new0();
+	sdb_num_set(db, "maxcnum", 0);
+	sdb_ns(db, "registers", true);
+	sdb_ns(db, "memory", true);
+	Sdb *checkpoints_sdb = sdb_ns(db, "checkpoints", true);
+	// arena 0: invalid base64 ("!") and a large declared size;
+	// snap: 4 decoded bytes but size 4096.
+	sdb_set(checkpoints_sdb, "0x0",
+		"{\"registers\":["
+		"{\"arena\":0,\"bytes\":\"QUFB!\",\"size\":4096}],"
+		"\"snaps\":["
+		"{\"name\":\"x\",\"addr\":0,\"addr_end\":0,\"size\":4096,"
+		"\"data\":\"QUFB\",\"perm\":0,\"user\":0,\"shared\":false}]}");
+	// Must return without crashing.
+	rz_debug_session_deserialize(s, db);
+	mu_assert_eq(s->checkpoints->len, 1, "checkpoint parsed");
+	RzDebugCheckpoint *chkpt = rz_vector_index_ptr(s->checkpoints, 0);
+	// Invalid base64 => arena 0 must not be populated.
+	mu_assert_null(chkpt->arena[0], "invalid-base64 arena rejected");
+	// Undersized snapshot data must be rejected (no snap kept).
+	mu_assert_eq(rz_list_length(chkpt->snaps), 0, "undersized snapshot rejected");
+	sdb_free(db);
+	rz_debug_session_free(s);
+	mu_end;
+}
+
 int all_tests() {
 	mu_run_test(test_session_save);
 	mu_run_test(test_session_load);
+	mu_run_test(test_session_load_malformed);
 	return tests_passed != tests_run;
 }
 

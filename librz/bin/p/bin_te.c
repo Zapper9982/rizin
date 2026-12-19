@@ -77,11 +77,11 @@ static RzPVector /*<RzBinSection *>*/ *sections(RzBinFile *bf) {
 	struct rz_bin_te_section_t *sections = NULL;
 	int i;
 
-	if (!(ret = rz_pvector_new(free))) {
+	if (!(ret = rz_pvector_new((RzPVectorFree)rz_bin_section_free))) {
 		return NULL;
 	}
 	if (!(sections = rz_bin_te_get_sections(bf->o->bin_obj))) {
-		free(ret);
+		rz_pvector_free(ret);
 		return NULL;
 	}
 	for (i = 0; !sections[i].last; i++) {
@@ -132,8 +132,8 @@ static RzBinInfo *info(RzBinFile *bf) {
 	ret->subsystem = rz_bin_te_get_subsystem(bf->o->bin_obj);
 	ret->type = rz_str_dup("EXEC (Executable file)");
 	ret->bits = rz_bin_te_get_bits(bf->o->bin_obj);
-	ret->big_endian = 1;
-	ret->dbg_info = 0;
+	ret->big_endian = true;
+	ret->dbg_info = RZ_BIN_DBG_STRIPPED;
 	ret->has_va = true;
 
 	sdb_num_set(bf->sdb, "te.bits", ret->bits);

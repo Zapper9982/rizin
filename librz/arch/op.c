@@ -2,9 +2,7 @@
 // SPDX-FileCopyrightText: 2010-2020 nibble <nibble.ds@gmail.com>
 // SPDX-License-Identifier: LGPL-3.0-only
 
-#include <rz_analysis.h>
-#include <rz_util.h>
-#include <rz_list.h>
+#include "analysis_private.h"
 
 RZ_API RzAnalysisOp *rz_analysis_op_new(void) {
 	RzAnalysisOp *op = RZ_NEW(RzAnalysisOp);
@@ -32,7 +30,9 @@ RZ_API void rz_analysis_op_init(RzAnalysisOp *op) {
 	op->refptr = 0;
 	op->val = UT64_MAX;
 	op->disp = UT64_MAX;
-	op->mmio_address = UT64_MAX;
+	for (int i = 0; i < RZ_ARRAY_SIZE(op->mmios); i++) {
+		op->mmios[i] = UT64_MAX;
+	}
 	op->stackptr = RZ_ANALYSIS_OP_INVALID_STACKPTR;
 }
 
@@ -40,12 +40,10 @@ RZ_API bool rz_analysis_op_fini(RzAnalysisOp *op) {
 	if (!op) {
 		return false;
 	}
-	rz_analysis_value_free(op->src[0]);
-	rz_analysis_value_free(op->src[1]);
-	rz_analysis_value_free(op->src[2]);
-	op->src[0] = NULL;
-	op->src[1] = NULL;
-	op->src[2] = NULL;
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(op->src); ++i) {
+		rz_analysis_value_free(op->src[i]);
+		op->src[i] = NULL;
+	}
 	rz_analysis_value_free(op->dst);
 	op->dst = NULL;
 	rz_list_free(op->access);
@@ -105,9 +103,11 @@ static int defaultCycles(RzAnalysisOp *op) {
  * \param addr The address the data is located.
  * \param data The buffer with the bytes to disassemble.
  * \param len Length of the \p data in bytes.
- * \param mask The which analysis details should be disassembled.
+ * \param mask Analysis details requested by the caller.
  *
- * \return The number of bytes which were disassembled. -1 in case of failure.
+ * \return The number of bytes disassembled, or -1 for an invalid instruction.
+ * With \c RZ_ANALYSIS_OP_MASK_INPUT_SIZE, a return value below -1 gives the
+ * negated minimum input length needed to finish decoding.
  */
 RZ_API int rz_analysis_op(RZ_NONNULL RzAnalysis *analysis, RZ_OUT RzAnalysisOp *op, ut64 addr, const ut8 *data, ut64 len, RzAnalysisOpMask mask) {
 	rz_return_val_if_fail(analysis && op && len > 0, -1);
@@ -366,9 +366,14 @@ RZ_API char *rz_analysis_op_to_string(RzAnalysis *analysis, RzAnalysisOp *op) {
 	if (!a1) {
 		a1 = rz_str_dup("?");
 	}
+	/* Older plugins use dst for indirect targets; read-only targets use src[0].
+	 * Track consistent target semantics at https://github.com/rizinorg/rizin/issues/6845. */
+	const char *target = op->dst ? r0 : a0;
 
 	switch (op->type & RZ_ANALYSIS_OP_TYPE_MASK) {
 	case RZ_ANALYSIS_OP_TYPE_MOV:
+	case RZ_ANALYSIS_OP_TYPE_LOAD:
+	case RZ_ANALYSIS_OP_TYPE_STORE:
 		snprintf(ret, sizeof(ret), "%s = %s", r0, a0);
 		break;
 	case RZ_ANALYSIS_OP_TYPE_CJMP:
@@ -387,7 +392,7 @@ RZ_API char *rz_analysis_op_to_string(RzAnalysis *analysis, RzAnalysisOp *op) {
 	case RZ_ANALYSIS_OP_TYPE_RJMP:
 	case RZ_ANALYSIS_OP_TYPE_IJMP:
 	case RZ_ANALYSIS_OP_TYPE_IRJMP:
-		snprintf(ret, sizeof(ret), "goto %s", r0);
+		snprintf(ret, sizeof(ret), "goto %s", target);
 		break;
 	case RZ_ANALYSIS_OP_TYPE_PUSH:
 	case RZ_ANALYSIS_OP_TYPE_UPUSH:
@@ -401,7 +406,7 @@ RZ_API char *rz_analysis_op_to_string(RzAnalysis *analysis, RzAnalysisOp *op) {
 	case RZ_ANALYSIS_OP_TYPE_RCALL:
 	case RZ_ANALYSIS_OP_TYPE_ICALL:
 	case RZ_ANALYSIS_OP_TYPE_IRCALL:
-		snprintf(ret, sizeof(ret), "%s()", r0);
+		snprintf(ret, sizeof(ret), "%s()", target);
 		break;
 	case RZ_ANALYSIS_OP_TYPE_CALL:
 		f = rz_analysis_get_fcn_in(analysis, op->jump, RZ_ANALYSIS_FCN_TYPE_NULL);
@@ -570,6 +575,98 @@ RZ_API RzStackAddr rz_analysis_op_apply_sp_effect(RzAnalysisOp *op, RzStackAddr 
 	default:
 		return sp;
 	}
+}
+
+#define X86_MAX_TRACKED_STACK_ALLOC 0x10000000ULL
+#define X86_CHKSTK_MIN_FRAME        0x1000ULL
+
+static bool x86_sp_track_reg_eq(RZ_NONNULL const char *a, RZ_NONNULL const char *b, int bits) {
+	rz_return_val_if_fail(a && b, false);
+	if (RZ_STR_EQ(a, b)) {
+		return true;
+	}
+	if (bits == 64 && ((a[0] == 'e' && b[0] == 'r') || (a[0] == 'r' && b[0] == 'e'))) {
+		return RZ_STR_EQ(a + 1, b + 1);
+	}
+	return false;
+}
+
+static bool x86_is_acc_reg(RZ_NONNULL const char *reg, int bits) {
+	rz_return_val_if_fail(reg, false);
+	return RZ_STR_EQ(reg, "eax") || (bits == 64 && RZ_STR_EQ(reg, "rax"));
+}
+
+/**
+ * \brief Apply \p op's stack pointer effect while tracking x86/x64 register-based
+ *        stack allocations such as `mov eax, IMM; call __chkstk; sub rsp, rax`.
+ *
+ * \param analysis Active RzAnalysis context
+ * \param op Decoded instruction (requires `RZ_ANALYSIS_OP_MASK_VAL` for register tracking)
+ * \param sp Current stack pointer relative to function entry
+ * \param track Optional per-block constant-register tracker state
+ * \return Updated stack pointer after \p op
+ */
+RZ_API RzStackAddr rz_analysis_op_apply_sp_effect_tracked(
+	RZ_NONNULL RzAnalysis *analysis,
+	RZ_NONNULL RzAnalysisOp *op,
+	RzStackAddr sp,
+	RZ_NULLABLE RzAnalysisSpTrack *track) {
+	rz_return_val_if_fail(analysis && op, sp);
+	if (op->stackop != RZ_ANALYSIS_STACK_NULL) {
+		if (track) {
+			track->valid = false;
+		}
+		return rz_analysis_op_apply_sp_effect(op, sp);
+	}
+	if (!track || !analysis_is_x86_32_or_64(analysis)) {
+		return sp;
+	}
+	const char *sp_reg = rz_reg_get_name(analysis->reg, RZ_REG_NAME_SP);
+	if (!sp_reg) {
+		return sp;
+	}
+	const ut32 op_type = op->type & RZ_ANALYSIS_OP_TYPE_MASK;
+	const char *dst_reg = (op->dst && op->dst->type == RZ_ANALYSIS_VAL_REG && op->dst->reg) ? op->dst->reg->name : NULL;
+	const char *src0_reg = (op->src[0] && op->src[0]->type == RZ_ANALYSIS_VAL_REG && op->src[0]->reg) ? op->src[0]->reg->name : NULL;
+
+	if (op_type == RZ_ANALYSIS_OP_TYPE_SUB && dst_reg && RZ_STR_EQ(dst_reg, sp_reg) && src0_reg) {
+		if (track->valid && x86_sp_track_reg_eq(track->reg, src0_reg, analysis->bits)) {
+			const st64 delta = (st64)track->val;
+			if (sp != RZ_STACK_ADDR_INVALID && sp >= ST64_MIN + delta) {
+				sp -= delta;
+			}
+		}
+		track->valid = false;
+		return sp;
+	}
+
+	if (op_type == RZ_ANALYSIS_OP_TYPE_MOV && dst_reg) {
+		if (op->src[0] && op->src[0]->type == RZ_ANALYSIS_VAL_IMM && op->val > 0 && op->val <= X86_MAX_TRACKED_STACK_ALLOC) {
+			track->valid = true;
+			track->after_call = false;
+			track->val = op->val;
+			rz_str_ncpy(track->reg, dst_reg, sizeof(track->reg));
+			return sp;
+		}
+		if (track->valid && (track->after_call || x86_sp_track_reg_eq(track->reg, dst_reg, analysis->bits))) {
+			track->valid = false;
+		}
+		return sp;
+	}
+
+	if (op_type == RZ_ANALYSIS_OP_TYPE_CALL) {
+		if (track->valid && !track->after_call && x86_is_acc_reg(track->reg, analysis->bits) && track->val >= X86_CHKSTK_MIN_FRAME) {
+			track->after_call = true;
+		} else {
+			track->valid = false;
+		}
+		return sp;
+	}
+
+	if (track->valid && (track->after_call || rz_analysis_op_is_eob(op) || (dst_reg && x86_sp_track_reg_eq(track->reg, dst_reg, analysis->bits)))) {
+		track->valid = false;
+	}
+	return sp;
 }
 
 /**

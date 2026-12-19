@@ -2,6 +2,7 @@ NAME=ps+ libc++ 32bit
 FILE=bins/elf/stdstring32-libc++.LOAD1
 ARGS=-n -m 0x08049ee8
 CMDS=<<EOF
+e asm.arch=x86
 on bins/elf/stdstring32-libc++.heap 0x09eb8000 > /dev/null
 f obj.empty_str 12 @ 0x0804a064
 f obj.long_str1 12 @ 0x0804a04c
@@ -28,6 +29,7 @@ NAME=ps+ libc++ 64bit
 FILE=bins/elf/stdstring64-libc++.LOAD1
 ARGS=-n -m 0x00600dc8
 CMDS=<<EOF
+e asm.arch=x86
 on bins/elf/stdstring64-libc++.heap 0x0128b000 > /dev/null
 f obj.empty_str 24 @ 0x006010b8
 f obj.long_str1 24 @ 0x00601088
@@ -193,5 +195,63 @@ ps
 EOF
 EXPECT=<<EOF
 🟪🟪
+EOF
+RUN
+
+NAME=Unicode 17.0.0 Tolong Siki script
+FILE==
+CMDS=<<EOF
+wx f091b6b0
+ps
+EOF
+EXPECT=<<EOF
+𑶰
+EOF
+RUN
+
+NAME=Unicode 17.0.0 Tai Yo script
+FILE==
+CMDS=<<EOF
+wx f09e9b80
+ps
+EOF
+EXPECT=<<EOF
+𞛀
+EOF
+RUN
+
+NAME=psi prints the string only
+FILE==
+CMDS=<<EOF
+wx 610062006300640065006600670068000000
+psi
+wz hello @ 0x40
+psi @ 0x40
+EOF
+EXPECT=<<EOF
+abcdefgh
+hello
+EOF
+RUN
+
+NAME=psb and psi in JSON
+FILE==
+CMDS=<<EOF
+wx 610062006300640065006600670068000000
+wz hello @ 0x40
+psb
+psbq
+psbj
+psij @ 0x30
+psij @ 0x100
+EOF
+EXPECT=<<EOF
+0x00000000 abcdefgh
+0x00000040 hello
+abcdefgh
+hello
+[{"addr":0,"size":18,"length":8,"type":"utf16le","string":"abcdefgh"},{"addr":64,"size":6,"length":5,"type":"ascii","string":"hello"}]
+{"addr":64,"size":6,"length":5,"type":"ascii","string":"hello"}
+{}
 EOF
 RUN

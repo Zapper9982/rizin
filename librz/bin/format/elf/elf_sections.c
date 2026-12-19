@@ -45,7 +45,9 @@ static const struct type_translation type_translation_table[] = {
 	{ SHT_SUNW_syminfo, "SYMINFO" },
 	{ SHT_GNU_verdef, "VERDEF" },
 	{ SHT_GNU_verneed, "VERNEED" },
-	{ SHT_GNU_versym, "VERSYM" }
+	{ SHT_GNU_versym, "VERSYM" },
+	// Rizin-internal pseudo type, see RZ_BIN_ELF_SECTION_TYPE_PLT.
+	{ RZ_BIN_ELF_SECTION_TYPE_PLT, "PLT" }
 };
 
 static const struct flag_translation flag_translation_table[] = {
@@ -220,7 +222,8 @@ static bool set_elf_section_aux(ELFOBJ *bin, RzBinElfSection *section, Elf_(Shdr
 		section->rva = bin->baddr + shdr->sh_offset;
 	} else {
 		if (shdr->sh_flags & SHF_ALLOC) {
-			section->rva = shdr->sh_addr;
+			// widen before scaling; see the note in elf_relocs.c
+			section->rva = (ut64)shdr->sh_addr * Elf_(rz_bin_elf_addr_scale)(bin);
 		} else {
 			section->rva = UT64_MAX;
 		}
@@ -367,11 +370,6 @@ RZ_OWN RzVector /*<RzBinElfSection>*/ *Elf_(rz_bin_elf_convert_sections)(RZ_NONN
 		return NULL;
 	}
 
-	if (!rz_vector_len(result)) {
-		rz_vector_free(result);
-		return NULL;
-	}
-
 	return result;
 }
 
@@ -379,10 +377,8 @@ RZ_OWN RzVector /*<Elf_(Shdr)>*/ *Elf_(rz_bin_elf_sections_new)(RZ_NONNULL ELFOB
 	rz_return_val_if_fail(bin, NULL);
 
 	if (!bin->ehdr.e_shnum) {
-		return NULL;
-	}
-
-	if (!Elf_(rz_bin_elf_check_array)(bin, bin->ehdr.e_shoff, bin->ehdr.e_shnum, sizeof(Elf_(Phdr)))) {
+		RZ_LOG_WARN("Number of sections is 0.\n");
+	} else if (!Elf_(rz_bin_elf_check_array)(bin, bin->ehdr.e_shoff, bin->ehdr.e_shnum, sizeof(Elf_(Phdr)))) {
 		RZ_LOG_WARN("Invalid section header (check array failed).\n");
 		return NULL;
 	}
@@ -441,4 +437,22 @@ bool Elf_(rz_bin_elf_has_sections)(RZ_NONNULL ELFOBJ *bin) {
 	rz_return_val_if_fail(bin, false);
 
 	return bin->sections;
+}
+
+/**
+ * \brief File offset of the code-address word in a PA64 procedure descriptor.
+ *
+ * The ABI reserves the first two doublewords. The last two hold the entry
+ * point and global pointer, even when adjacent descriptors overlap.
+ */
+ut64 Elf_(rz_bin_elf_parisc64_entry_word)(RZ_NONNULL ELFOBJ *bin, ut64 descriptor) {
+	const RzBinElfSection *opd = bin->elfctx ? bin->elfctx->parisc_opd : NULL;
+	if (!opd || !opd->is_valid || opd->type != SHT_PROGBITS || descriptor < opd->rva) {
+		return UT64_MAX;
+	}
+	ut64 delta = descriptor - opd->rva;
+	if ((delta & 7) || delta > opd->size || opd->size - delta < 32) {
+		return UT64_MAX;
+	}
+	return opd->offset + delta + 16;
 }

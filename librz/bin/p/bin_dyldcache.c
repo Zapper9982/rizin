@@ -13,11 +13,8 @@
 
 #define RZ_DYLDCACHE_VFILE_NAME_REBASED "rebased"
 
-static ut64 bin_obj_va2pa(ut64 p, ut32 *offset, ut32 *left, RzBinFile *bf) {
-	if (!bf || !bf->o || !bf->o->bin_obj) {
-		return 0;
-	}
-	RzDyldCache *cache = (RzDyldCache *)((struct MACH0_(obj_t) *)bf->o->bin_obj)->user;
+static ut64 bin_obj_va2pa(ut64 p, ut32 *offset, ut32 *left, void *user) {
+	RzDyldCache *cache = (RzDyldCache *)user;
 	if (!cache) {
 		return 0;
 	}
@@ -41,7 +38,7 @@ static struct MACH0_(obj_t) * bin_to_mach0(RzBinFile *bf, RzDyldBinImage *bin) {
 
 	struct MACH0_(opts_t) opts;
 	MACH0_(opts_set_default)
-	(&opts, bf);
+	(&opts);
 	opts.header_at = bin->header_at - bin->hdr_offset;
 	opts.symbols_off = bin->symbols_off;
 
@@ -126,7 +123,7 @@ static RzBinInfo *dyldcache_info(RzBinFile *bf) {
 	ret->type = rz_str_dup(rz_dyldcache_get_type_str(cache));
 	ret->has_va = true;
 	ret->big_endian = big_endian;
-	ret->dbg_info = 0;
+	ret->dbg_info = RZ_BIN_DBG_STRIPPED;
 	return ret;
 }
 
@@ -143,6 +140,8 @@ void symbols_from_bin(RzDyldCache *cache, RzPVector /*<RzBinSymbol *>*/ *ret, Rz
 
 	const struct symbol_t *symbols = MACH0_(get_symbols)(mach0);
 	if (!symbols) {
+		MACH0_(mach0_free)
+		(mach0);
 		return;
 	}
 	int i;
@@ -378,7 +377,7 @@ static RzPVector /*<RzBinClass *>*/ *dyldcache_classes(RzBinFile *bf) {
 		return NULL;
 	}
 
-	RzPVector *ret = rz_pvector_new(free);
+	RzPVector *ret = rz_pvector_new((RzPVectorFree)rz_bin_class_free);
 	if (!ret) {
 		return NULL;
 	}
@@ -428,12 +427,17 @@ static RzPVector /*<RzBinClass *>*/ *dyldcache_classes(RzBinFile *bf) {
 				continue;
 			}
 
+			// rz_dyldcache_va2pa() returns 0 for unmapped addresses (the cache header is at 0)
+			ut64 offset = rz_dyldcache_va2pa(cache, sections[i].addr, NULL, NULL);
+			// the section size comes from the file
+			if (!offset || offset > rz_buf_size(buf) || sections[i].size > rz_buf_size(buf) - offset) {
+				continue;
+			}
 			ut8 *pointers = malloc(sections[i].size);
 			if (!pointers) {
 				continue;
 			}
 
-			ut64 offset = rz_dyldcache_va2pa(cache, sections[i].addr, NULL, NULL);
 			if (rz_buf_read_at(buf, offset, pointers, sections[i].size) < sections[i].size) {
 				RZ_FREE(pointers);
 				continue;
@@ -451,8 +455,12 @@ static RzPVector /*<RzBinClass *>*/ *dyldcache_classes(RzBinFile *bf) {
 
 				RzBinClass *klass;
 				if (!(klass = RZ_NEW0(RzBinClass)) ||
-					!(klass->methods = rz_list_new()) ||
-					!(klass->fields = rz_list_new())) {
+					!(klass->methods = rz_list_newf((RzListFree)rz_bin_symbol_free)) ||
+					!(klass->fields = rz_list_newf((RzListFree)rz_bin_class_field_free))) {
+					if (klass) {
+						rz_list_free(klass->methods);
+						rz_list_free(klass->fields);
+					}
 					RZ_FREE(klass);
 					RZ_FREE(pointers);
 					RZ_FREE(sections);
@@ -472,9 +480,11 @@ static RzPVector /*<RzBinClass *>*/ *dyldcache_classes(RzBinFile *bf) {
 				bf->o->bin_obj = cache;
 
 				if (!klass->name) {
-					RZ_LOG_ERROR("CLASS ERROR AT 0x%llx, is_classlist %d\n", pointer_to_class, is_classlist);
+					RZ_LOG_ERROR("CLASS ERROR AT 0x%" PFMT64x ", is_classlist %d\n", pointer_to_class, is_classlist);
 					klass->name = rz_str_newf("UnnamedClass%u", num_of_unnamed_class);
 					if (!klass->name) {
+						rz_list_free(klass->methods);
+						rz_list_free(klass->fields);
 						RZ_FREE(klass);
 						RZ_FREE(pointers);
 						RZ_FREE(sections);
@@ -495,6 +505,7 @@ static RzPVector /*<RzBinClass *>*/ *dyldcache_classes(RzBinFile *bf) {
 		(mach0);
 	}
 
+	rz_buf_free(owned_buf);
 	return ret;
 
 beach:
@@ -708,7 +719,12 @@ static RzStructuredData *dyldcache_structure(RzBinFile *bf) {
 			return NULL;
 		}
 
-		ut64 total_size = cache->hdr->imagesTextCount * sizeof(cache_text_info_t);
+		ut64 total_size = (ut64)cache->hdr->imagesTextCount * sizeof(cache_text_info_t);
+		const ut64 buf_size = rz_buf_size(cache->buf);
+		if (cache->hdr->imagesTextOffset > buf_size || total_size > buf_size - cache->hdr->imagesTextOffset) {
+			RZ_LOG_ERROR("dyldcache: invalid images text info\n");
+			return info;
+		}
 		cache_text_info_t *text_infos = malloc(total_size);
 		if (!text_infos) {
 			RZ_LOG_ERROR("dyldcache: failed to allocate size: %" PFMT64u "\n", total_size);

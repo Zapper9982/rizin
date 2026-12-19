@@ -10,45 +10,26 @@
 #include "dalvik/opcode.h"
 #include "../../bin/format/dex/dex.h"
 
-static const char *getCond(ut8 cond) {
-	switch (cond) {
-	case 0x32: // if-eq
-		return "$z";
-	case 0x33: // if-ne
-		return "$z,!";
-	case 0x34: // if-lt
-		return "63,$c,!";
-	case 0x35: // if-ge
-		return "63,$c,$z,|";
-	case 0x36: // if-gt
-		return "63,$c";
-	case 0x37: // if-le
-		return "63,$c,!,$z,|";
+/**
+ * \brief Read a whole switch payload, so unmapped bytes cannot become cases.
+ *
+ * The shared analysis read callback pads gaps, as instruction fetches need, so
+ * it is only the fallback for clients without IO.
+ */
+static bool read_switch_payload(RzAnalysis *analysis, ut64 addr, ut8 *buf, int len) {
+	RzIOBind *iob = rz_analysis_get_io_bind(analysis);
+	if (iob->nread_at) {
+		return iob->nread_at(iob->io, addr, buf, len) == len;
 	}
-	return "";
+	return analysis->cb.read_at && analysis->cb.read_at(analysis, addr, buf, len);
 }
 
-static const char *getCondz(ut8 cond) {
-	switch (cond) {
-	case 0x38: // if-eqz
-		return "NOP";
-	case 0x39: // if-nez
-		return "!";
-	case 0x3a: // if-ltz
-		return "0,==,63,$c,!";
-	case 0x3b: // if-gez
-		return "0,==,63,$c,$z,|";
-	case 0x3c: // if-gtz
-		return "0,==,63,$c";
-	case 0x3d: // if-lez
-		return "0,==,63,$c,!";
-	}
-	return "";
-}
-
-static RzAnalysisSwitchOp *parse_packed_switch_payload(RzAnalysis *analysis, ut64 addr, ut64 payload_addr) {
+/**
+ * \brief Decode signed keys and instruction-relative targets in a packed switch.
+ */
+static RzAnalysisSwitchOp *parse_packed_switch_payload(RzAnalysis *analysis, ut64 addr, ut64 payload_addr, ut64 default_addr) {
 	ut8 payload_header[8];
-	if (!analysis->read_at || !analysis->read_at(analysis, payload_addr, payload_header, 8)) {
+	if (!read_switch_payload(analysis, payload_addr, payload_header, sizeof(payload_header))) {
 		return NULL;
 	}
 
@@ -57,20 +38,20 @@ static RzAnalysisSwitchOp *parse_packed_switch_payload(RzAnalysis *analysis, ut6
 	}
 
 	ut16 size = rz_read_at_le16(payload_header, 2);
-	ut32 first_key = rz_read_at_le32(payload_header, 4);
-	ut32 last_key = first_key + size - 1;
+	st64 first_key = (st32)rz_read_at_le32(payload_header, 4);
+	st64 last_key = first_key + size - 1;
 	ut8 *table;
 
-	if (size == 0 || !(table = rz_mem_alloc(size * 4))) {
+	if (size == 0 || last_key > ST32_MAX || !(table = rz_mem_alloc(size * 4))) {
 		return NULL;
 	}
 
-	if (!analysis->read_at(analysis, payload_addr + 8, table, size * 4)) {
+	if (!read_switch_payload(analysis, payload_addr + sizeof(payload_header), table, size * 4)) {
 		rz_mem_free(table);
 		return NULL;
 	}
 
-	RzAnalysisSwitchOp *result = rz_analysis_switch_op_new(addr, first_key, last_key, 0);
+	RzAnalysisSwitchOp *result = rz_analysis_switch_op_new(addr, first_key, last_key, default_addr);
 
 	if (!result) {
 		rz_mem_free(table);
@@ -78,7 +59,7 @@ static RzAnalysisSwitchOp *parse_packed_switch_payload(RzAnalysis *analysis, ut6
 	}
 
 	for (ut16 i = 0; i < size; i++) {
-		ut32 target = rz_read_at_le32(table, i * 4);
+		st64 target = (st32)rz_read_at_le32(table, i * 4);
 		if (!rz_analysis_switch_op_add_case(result, addr, first_key + i, addr + target * 2)) {
 			goto error;
 		}
@@ -93,9 +74,12 @@ error:
 	return NULL;
 }
 
-static RzAnalysisSwitchOp *parse_sparse_switch_payload(RzAnalysis *analysis, ut64 addr, ut64 payload_addr) {
+/**
+ * \brief Decode sparse keys and targets relative to the switch, not the payload.
+ */
+static RzAnalysisSwitchOp *parse_sparse_switch_payload(RzAnalysis *analysis, ut64 addr, ut64 payload_addr, ut64 default_addr) {
 	ut8 payload_header[4];
-	if (!analysis->read_at || !analysis->read_at(analysis, payload_addr, payload_header, 4)) {
+	if (!read_switch_payload(analysis, payload_addr, payload_header, sizeof(payload_header))) {
 		return NULL;
 	}
 
@@ -110,14 +94,14 @@ static RzAnalysisSwitchOp *parse_sparse_switch_payload(RzAnalysis *analysis, ut6
 		return NULL;
 	}
 
-	if (!analysis->read_at(analysis, payload_addr + 4, table, size * 8)) {
+	if (!read_switch_payload(analysis, payload_addr + sizeof(payload_header), table, size * 8)) {
 		rz_mem_free(table);
 		return NULL;
 	}
 
-	ut32 first_key = rz_read_at_le32(table, 0);
-	ut32 last_key = rz_read_at_le32(table, size * 4 - 4);
-	RzAnalysisSwitchOp *result = rz_analysis_switch_op_new(addr, first_key, last_key, 0);
+	st64 first_key = (st32)rz_read_at_le32(table, 0);
+	st64 last_key = (st32)rz_read_at_le32(table, size * 4 - 4);
+	RzAnalysisSwitchOp *result = rz_analysis_switch_op_new(addr, first_key, last_key, default_addr);
 
 	if (!result) {
 		rz_mem_free(table);
@@ -125,8 +109,8 @@ static RzAnalysisSwitchOp *parse_sparse_switch_payload(RzAnalysis *analysis, ut6
 	}
 
 	for (ut16 i = 0; i < size; i++) {
-		ut32 key = rz_read_at_le32(table, i * 4);
-		ut32 target = rz_read_at_le32(table, (size + i) * 4);
+		st64 key = (st32)rz_read_at_le32(table, i * 4);
+		st64 target = (st32)rz_read_at_le32(table, (size + i) * 4);
 
 		if (!rz_analysis_switch_op_add_case(result, addr, key, addr + target * 2)) {
 			goto error;
@@ -154,14 +138,6 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	op->nopcode = 1; // Necessary??
 	op->id = data[0];
 
-	ut32 vA = 0;
-	ut32 vB = 0;
-	ut32 vC = 0;
-	if (len > 3) {
-		vA = data[1];
-		vB = data[2];
-		vC = data[3];
-	}
 	switch (data[0]) {
 	case 0xca: // rem-float:
 		op->family = RZ_ANALYSIS_OP_FAMILY_FPU;
@@ -175,18 +151,14 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0x12: // const/4
 	{
 		op->type = RZ_ANALYSIS_OP_TYPE_MOV;
-		ut32 vB = (data[1] & 0x0f);
 		ut32 vA = (data[1] & 0xf0) >> 4;
-		ut32 vC = (len > 4) ? rz_read_le32(data + 2) : 0x22;
+		ut32 vC = (len >= 6) ? rz_read_le32(data + 2) : 0x22;
 		// op->stackop = RZ_ANALYSIS_STACK_SET;
 		// op->ptr = vC; // why
 		ut64 val = vC ? vC : vA;
 		op->val = val;
 		//		op->reg = vB;
 		op->nopcode = 2;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			esilprintf(op, "0x%" PFMT64x ",v%d,=", val, vB);
-		}
 	} break;
 	case 0x01: // move
 	case 0x07: // move-object
@@ -196,16 +168,10 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 		ut32 vA = (data[1] & 0xf0) >> 4;
 		if (vA == vB) {
 			op->type = RZ_ANALYSIS_OP_TYPE_NOP;
-			if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-				esilprintf(op, ",");
-			}
 		} else {
 			op->type = RZ_ANALYSIS_OP_TYPE_MOV;
 			// op->stackop = RZ_ANALYSIS_STACK_SET;
 			// op->ptr = -vA;
-			if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-				esilprintf(op, "v%d,v%d,=", vA, vB);
-			}
 		}
 	} break;
 	case 0x02: // move/from16
@@ -216,14 +182,7 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0x09: // move-object/16
 	case 0x13: // const/16
 		op->type = RZ_ANALYSIS_OP_TYPE_MOV;
-		if (len > 2) {
-			int vA = (int)data[1];
-			ut32 vB = (data[3] << 8) | data[2];
-			if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-				esilprintf(op, "v%d,v%d,=", vA, vB);
-			}
-			op->val = vB;
-		}
+		op->val = rz_read_at_le16(data, 2);
 		break;
 	case 0x18: // const-wide
 	case 0x19: // const-wide
@@ -236,24 +195,11 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0x0b: // move-result-wide
 		// TODO: add MOVRET OP TYPE ??
 		op->type = RZ_ANALYSIS_OP_TYPE_MOV;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = data[1];
-			esilprintf(op, "sp,v%d,=[8],8,sp,+=,8", vA);
-		}
 		break;
 	case 0x1a: // const-string
 		op->type = RZ_ANALYSIS_OP_TYPE_MOV;
 		op->datatype = RZ_ANALYSIS_DATATYPE_STRING;
-		if (len > 2) {
-			ut32 vA = data[1];
-			ut32 vB = (data[3] << 8) | data[2];
-			ut64 offset = RZ_ANALYSIS_GET_OFFSET(analysis, 's', vB);
-			op->ptr = offset;
-			if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-				// op->refptr = 0;
-				esilprintf(op, "0x%" PFMT64x ",v%d,=", offset, vA);
-			}
-		}
+		op->ptr = RZ_ANALYSIS_GET_OFFSET(analysis, 's', rz_read_at_le16(data, 2));
 		break;
 	case 0x1c: // const-class
 		op->type = RZ_ANALYSIS_OP_TYPE_MOV;
@@ -275,34 +221,16 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0x8d: // int-to-byte
 	case 0x8e: // int-to-char
 		op->type = RZ_ANALYSIS_OP_TYPE_CAST;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = (data[1] & 0x0f);
-			ut32 vB = (data[1] & 0xf0) >> 4;
-			esilprintf(op, "v%d,0xff,&,v%d,=", vB, vA);
-		}
 		break;
 	case 0x8f: // int-to-short
 		op->type = RZ_ANALYSIS_OP_TYPE_CAST;
 		// op->datatype = RZ_ANALYSIS_DATATYPE_INT32 | RZ_ANALYSIS_DATATYPE_INT16;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = (data[1] & 0x0f);
-			ut32 vB = (data[1] & 0xf0) >> 4;
-			esilprintf(op, "v%d,0xffff,&,v%d,=", vB, vA);
-		}
 		break;
 	case 0x84: // long-to-int
 		op->type = RZ_ANALYSIS_OP_TYPE_CAST;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = (data[1] & 0x0f);
-			ut32 vB = (data[1] & 0xf0) >> 4;
-			esilprintf(op, "v%d,0xffffffff,&,v%d,=", vB, vA);
-		}
 		break;
 	case 0x20: // instance-of
 		op->type = RZ_ANALYSIS_OP_TYPE_CMP;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			esilprintf(op, "%d,instanceof,%d,-,!,v%d,=", vC, vB, vA);
-		}
 		break;
 	case 0x21: // array-length
 		op->type = RZ_ANALYSIS_OP_TYPE_LENGTH;
@@ -342,23 +270,10 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 		break;
 	case 0x54: // iget-object
 		op->type = RZ_ANALYSIS_OP_TYPE_LOAD;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = (data[1] & 0x0f);
-			ut32 vB = (data[1] & 0xf0) >> 4;
-			ut32 vC = (data[2] & 0x0f);
-			esilprintf(op, "%d,v%d,iget,v%d,=", vC, vB, vA);
-		}
 		break;
 	case 0x63: // sget-boolean
 		op->datatype = RZ_ANALYSIS_DATATYPE_BOOLEAN;
 		op->type = RZ_ANALYSIS_OP_TYPE_LOAD;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = (data[1] & 0x0f);
-			ut32 vB = (data[1] & 0xf0) >> 4;
-			ut32 vC = (data[2] & 0x0f);
-			const char *vT = "-boolean";
-			esilprintf(op, "%d,%d,sget%s,v%d,=", vC, vB, vT, vA);
-		}
 		break;
 	case 0x62: // sget-object
 	{
@@ -366,10 +281,6 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 		op->type = RZ_ANALYSIS_OP_TYPE_LOAD;
 		ut32 vC = len > 3 ? (data[3] << 8) | data[2] : 0;
 		op->ptr = analysis->binb.get_offset(analysis->binb.bin, 'f', vC);
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = (data[1] & 0x0f);
-			esilprintf(op, "%" PFMT64d ",v%d,=", op->ptr, vA);
-		}
 	} break;
 	case 0x6b: // sput-byte
 	case 0x6d: // sput-short
@@ -398,23 +309,15 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0x68: // sput-wide
 	case 0x6a: // sput-boolean
 	case 0x6c: // sput-wide
-	case 0xfe: // sput
-	{
+	case 0xfe: { // sput
 		op->type = RZ_ANALYSIS_OP_TYPE_STORE;
 		ut32 vC = len > 3 ? (data[3] << 8) | data[2] : 0;
 		op->ptr = analysis->binb.get_offset(analysis->binb.bin, 'f', vC);
-	}
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = (data[1] & 0x0f);
-			esilprintf(op, "%" PFMT64d ",v%d,=", op->ptr, vA);
-		}
 		break;
+	}
 	case 0xad: // mul-double
 		op->family = RZ_ANALYSIS_OP_FAMILY_FPU;
 		op->type = RZ_ANALYSIS_OP_TYPE_MUL;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			esilprintf(op, "v%d,v%d,*,v%d,=", vC, vB, vA);
-		}
 		break;
 	case 0x9d:
 	case 0xc8: // mul-float
@@ -425,13 +328,6 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0x92:
 	case 0xb2:
 		op->type = RZ_ANALYSIS_OP_TYPE_MUL;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = (data[1] & 0x0f);
-			ut32 vB = (data[1] & 0xf0) >> 4;
-			ut32 vC = (data[2] << 8) | data[3];
-			esilprintf(op, "%d,v%d,*,v%d,=", vC, vB, vA);
-			op->val = vC;
-		}
 		break;
 	case 0x7c: // not-int
 	case 0x7e: // not-long
@@ -497,23 +393,12 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0xf1: // return-void-barrier
 		op->type = RZ_ANALYSIS_OP_TYPE_RET;
 		op->eob = true;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			if (data[0] == 0x0e) { // return-void
-				esilprintf(op, "sp,[8],ip,=,8,sp,+=");
-			} else {
-				ut32 vA = data[1];
-				esilprintf(op, "sp,[8],ip,=,8,sp,+=,8,sp,-=,v%d,sp,=[8]", vA);
-			}
-		}
 		break;
 	case 0x28: // goto
 		if (len > 1) {
 			st32 rel = (signed char)data[1];
 			op->jump = addr + (rel * 2);
 			op->type = RZ_ANALYSIS_OP_TYPE_JMP;
-			if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-				esilprintf(op, "0x%" PFMT64x ",ip,=", op->jump);
-			}
 		}
 		break;
 	case 0x29: // goto/16
@@ -521,37 +406,32 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 			st32 rel = (short)(data[3] << 8 | data[2]);
 			op->jump = addr + (rel * 2);
 			op->type = RZ_ANALYSIS_OP_TYPE_JMP;
-			if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-				esilprintf(op, "0x%" PFMT64x ",ip,=", op->jump);
-			}
 		}
 		break;
-	case 0x2a: // goto/32
-		if (len > 5) {
-			st32 rel = (st32)(data[2] | (data[3] << 8) | (data[4] << 16) | (data[5] << 24));
-			op->jump = addr + (rel * 2);
-			op->type = RZ_ANALYSIS_OP_TYPE_JMP;
-			if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-				esilprintf(op, "0x%" PFMT64x ",ip,=", op->jump);
-			}
-		}
+	case 0x2a: { // goto/32
+		st32 rel = (st32)rz_read_at_le32(data, 2);
+		op->jump = addr + (rel * 2);
+		op->type = RZ_ANALYSIS_OP_TYPE_JMP;
 		break;
-	case 0x2b:
-		op->switch_op = parse_packed_switch_payload(analysis, addr, addr + 2 * rz_read_at_le32(data, 2));
+	}
+	case 0x2b: // packed-switch
+	case 0x2c: { // sparse-switch
+		// DEX offsets are signed counts of 16-bit code units.
+		st64 offset = (st32)rz_read_at_le32(data, 2);
+		ut64 payload_addr = addr + offset * 2;
 		op->type = RZ_ANALYSIS_OP_TYPE_SWITCH;
+		op->fail = addr + sz;
+		op->eob = true;
+		op->switch_op = data[0] == 0x2b
+			? parse_packed_switch_payload(analysis, addr, payload_addr, op->fail)
+			: parse_sparse_switch_payload(analysis, addr, payload_addr, op->fail);
 		break;
-	case 0x2c:
-		op->switch_op = parse_sparse_switch_payload(analysis, addr, addr + 2 * rz_read_at_le32(data, 2));
-		op->type = RZ_ANALYSIS_OP_TYPE_SWITCH;
-		break;
+	}
 	case 0x3e: // glitch 0 width instruction .. invalid instruction
 	case 0x43:
 		op->type = RZ_ANALYSIS_OP_TYPE_ILL;
 		op->size = 1;
 		op->eob = true;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			esilprintf(op, ",");
-		}
 		break;
 	case 0x2d: // cmpl-float
 	case 0x2e: // cmpg-float
@@ -570,15 +450,9 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0x37: // if-le
 		op->type = RZ_ANALYSIS_OP_TYPE_CJMP;
 		if (len > 3) {
-			int rel = (int)(data[3] << 8 | data[2]);
+			st32 rel = (st16)rz_read_at_le16(data, 2);
 			op->jump = addr + (rel * 2);
 			op->fail = addr + sz;
-			if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-				ut32 vA = data[1];
-				ut32 vB = data[2];
-				const char *cond = getCond(data[0]);
-				esilprintf(op, "v%d,v%d,==,%s,?{,%" PFMT64d ",ip,=}", vB, vA, cond, op->jump);
-			}
 		}
 		break;
 	case 0x38: // if-eqz
@@ -589,37 +463,23 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0x3d: // if-lez
 		op->type = RZ_ANALYSIS_OP_TYPE_CJMP;
 		if (len > 3) {
-			int rel = (int)(data[3] << 8 | data[2]);
+			st32 rel = (st16)rz_read_at_le16(data, 2);
 			op->jump = addr + (rel * 2);
 			op->fail = addr + sz;
-			if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-				ut32 vA = data[1];
-				const char *cond = getCondz(data[0]);
-				esilprintf(op, "v%d,%s,?{,%" PFMT64d ",ip,=}", vA, cond, op->jump);
-			}
 		}
 		break;
 	case 0xec: // breakpoint
 		op->type = RZ_ANALYSIS_OP_TYPE_TRAP;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			esilprintf(op, "TRAP");
-		}
 		break;
 	case 0x1d: // monitor-enter
 		op->type = RZ_ANALYSIS_OP_TYPE_PUSH;
 		op->stackop = RZ_ANALYSIS_STACK_INC;
 		op->stackptr = 1;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			esilprintf(op, ",");
-		}
 		break;
 	case 0x1e: // monitor-exit /// wrong type?
 		op->type = RZ_ANALYSIS_OP_TYPE_POP;
 		op->stackop = RZ_ANALYSIS_STACK_INC;
 		op->stackptr = -1;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			esilprintf(op, ",");
-		}
 		break;
 	case 0x73: // invalid
 		break;
@@ -642,9 +502,6 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 				op->jump = dst;
 			}
 			op->fail = addr + sz;
-			if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-				esilprintf(op, "8,sp,-=,0x%" PFMT64x ",sp,=[8],0x%" PFMT64x ",ip,=", op->fail, op->jump);
-			}
 		}
 		break;
 	case 0x78: // invokeinterface/range
@@ -664,9 +521,6 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 			} else {
 				op->type = RZ_ANALYSIS_OP_TYPE_CALL;
 				op->jump = dst;
-				if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-					esilprintf(op, "8,sp,-=,0x%" PFMT64x ",sp,=[8],0x%" PFMT64x ",ip,=", op->fail, op->jump);
-				}
 			}
 		} else {
 			rz_warn_if_reached();
@@ -675,10 +529,6 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0x27: // throw
 	{
 		op->type = RZ_ANALYSIS_OP_TYPE_TRAP;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = data[1];
-			esilprintf(op, "v%d,TRAP", vA);
-		}
 	} break;
 	case 0xee: // execute-inline
 	case 0xef: // execute-inline/range
@@ -689,45 +539,24 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 		break;
 	case 0x22: // new-instance
 		op->type = RZ_ANALYSIS_OP_TYPE_NEW;
-		if (len > 2) {
-			// resolve class name for vB
-			int vB = (data[3] << 8) | data[2];
-			ut64 off = RZ_ANALYSIS_GET_OFFSET(analysis, 't', vB);
-			op->ptr = off;
-			if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-				int vA = (int)data[1];
-				esilprintf(op, "%" PFMT64d ",new,v%d,=", off, vA);
-			}
-		}
+		// resolve class name for vB
+		op->ptr = RZ_ANALYSIS_GET_OFFSET(analysis, 't', rz_read_at_le16(data, 2));
 		break;
 	case 0x23: // new-array
 		op->type = RZ_ANALYSIS_OP_TYPE_NEW;
 		// 0x1c, 0x1f, 0x22
-		if (len > 2 && mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = (data[1] & 0x0f);
-			ut32 vB = (data[1] & 0xf0) >> 4;
-			ut32 vC = (int)data[2] | (data[3] << 8);
-			esilprintf(op, "%d,%d,new-array,v%d,=", vC, vB, vA);
-		}
 		break;
 	case 0x24: // filled-new-array
 	case 0x25: // filled-new-array-range
 	case 0x26: // filled-new-array-data
 		op->type = RZ_ANALYSIS_OP_TYPE_NEW;
 		// 0x1c, 0x1f, 0x22
-		if (len > 2) {
-			// int vA = (int) data[1];
-			int vB = (data[3] << 8) | data[2];
-			// resolve class name for vB
-			ut64 off = RZ_ANALYSIS_GET_OFFSET(analysis, 't', vB);
-			op->ptr = off;
-		}
+		// int vA = (int) data[1];
+		// resolve class name for vB
+		op->ptr = RZ_ANALYSIS_GET_OFFSET(analysis, 't', rz_read_at_le16(data, 2));
 		break;
 	case 0x00: // nop
 		op->type = RZ_ANALYSIS_OP_TYPE_NOP;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			esilprintf(op, ",");
-		}
 		break;
 	case 0x90: // add-int
 	case 0x9b: // add-long
@@ -740,11 +569,6 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0xd0: // add-int/lit16
 	case 0xd8: // add-int/lit8
 		op->type = RZ_ANALYSIS_OP_TYPE_ADD;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vB = (data[1] & 0x0f);
-			ut32 vA = (data[1] & 0xf0) >> 4;
-			esilprintf(op, "v%d,v%d,+=", vB, vA);
-		}
 		break;
 	case 0xa7: // sub-float
 	case 0xcc: // sub-double
@@ -757,9 +581,6 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0xd1: // sub-int/2addr
 	case 0x9c: // sub-long
 		op->type = RZ_ANALYSIS_OP_TYPE_SUB;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			esilprintf(op, "v%d,v%d,-,v%d,=", vC, vB, vA);
-		}
 		break;
 	case 0x7b: // neg-int
 	case 0x7d: // neg-long
@@ -778,13 +599,6 @@ static int dalvik_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut
 	case 0xc1: // or-long/2addr
 	case 0xa1: // or-long
 		op->type = RZ_ANALYSIS_OP_TYPE_OR;
-		if (mask & RZ_ANALYSIS_OP_MASK_ESIL) {
-			ut32 vA = (data[1] & 0x0f);
-			ut32 vB = (data[1] & 0xf0) >> 4;
-			ut32 vC = (data[2] << 8) | data[3];
-			esilprintf(op, "%d,v%d,|,v%d,=", vC, vB, vA);
-			op->val = vC;
-		}
 		break;
 	case 0xe0: // lshl
 	case 0xc3: // lshl
@@ -880,7 +694,6 @@ RzAnalysisPlugin rz_analysis_plugin_dalvik = {
 	.get_reg_profile = &get_reg_profile,
 	.license = "LGPL3",
 	.bits = 32,
-	.esil = false,
 	.desc = "Dalvik (Android VM) bytecode analysis plugin",
 	.op = &dalvik_op,
 	.archinfo = archinfo,

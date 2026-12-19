@@ -847,12 +847,12 @@ static bool Evaluation_evaluate_one_operation(
 			goto err;
 		}
 		Value clone = { 0 };
-		if (!Value_clone_into(value, &clone) &&
+		if (Value_clone_into(value, &clone) &&
 			Evaluation_push(self, &clone)) {
-			Value_fini(&clone);
-			goto err;
+			break;
 		}
-		break;
+		Value_fini(&clone);
+		goto err;
 	}
 	case OPERATION_KIND_SWAP: {
 		Value a = { 0 };
@@ -1008,6 +1008,7 @@ static bool Evaluation_evaluate_one_operation(
 				loc->kind = RzBinDwarfLocationKind_REGISTER_OFFSET;
 				loc->offset += operation.frame_offset.offset;
 			} else {
+				rz_bin_dwarf_location_free(loc);
 				self->state.kind = EVALUATION_STATE_WAITING;
 				out->kind = OperationEvaluationResult_WAITING;
 				out->waiting._1 = EvaluationStateWaiting_FbReg;
@@ -1092,6 +1093,7 @@ static bool Evaluation_evaluate_one_operation(
 		out->kind = OperationEvaluationResult_COMPLETE;
 		if (val1.type == RzBinDwarfValueType_LOCATION) {
 			MEM_CPY(Location, &out->complete, val1.location);
+			rz_bin_dwarf_location_free(val1.location);
 		} else {
 			out->complete.kind = RzBinDwarfLocationKind_VALUE;
 			MEM_CPY(Value, &out->complete.value, &val1);
@@ -1363,7 +1365,7 @@ RZ_API RZ_BORROW RzVector /*<RzBinDwarfPiece>*/ *rz_bin_dwarf_evaluation_result(
 }
 
 static bool RzBinDwarfEvaluationResult_to_loc(
-	RzBinDwarfEvaluation *eval, RzBinDwarfEvaluationResult *eval_result, Location *loc) {
+	RZ_OWN_IF_VALID RzBinDwarfEvaluation *eval, RZ_OWN_IF_VALID RzBinDwarfEvaluationResult *eval_result, Location *loc) {
 	if (!loc) {
 		return false;
 	}
@@ -1374,23 +1376,24 @@ static bool RzBinDwarfEvaluationResult_to_loc(
 		return true;
 	}
 
-	bool result = false;
 	RzVector *pieces = rz_bin_dwarf_evaluation_result(eval);
 	if (!pieces || rz_vector_empty(pieces)) {
-		goto beach;
+		// The expression is not empty, but ran to its end without leaving a value,
+		// so it is not a valid location description (or we misparsed it).
+		RZ_LOG_WARN("DWARF expression in unit 0x%" PFMT64x " yields no location, it is invalid or unsupported\n",
+			eval->unit->offset);
+		// Ownership of eval and eval_result stays with the caller on failure.
+		return false;
 	}
 	if (rz_vector_len(pieces) == 1) {
 		Location_cpy(loc, ((RzBinDwarfPiece *)rz_vector_index_ptr(pieces, 0))->location);
-		result = true;
 	} else {
 		loc->kind = RzBinDwarfLocationKind_COMPOSITE;
 		loc->composite = rz_vector_clonef(pieces, (RzVectorItemCpyFunc)RzBinDwarfPiece_cpy);
-		result = true;
 	}
-beach:
 	rz_bin_dwarf_evaluation_free(eval);
 	RzBinDwarfEvaluationResult_free(eval_result);
-	return result;
+	return true;
 }
 
 /**
@@ -1412,6 +1415,7 @@ RZ_API RZ_OWN RzBinDwarfLocation *rz_bin_dwarf_location_from_block(
 	}
 
 	RzBinDwarfEvaluation *eval = NULL;
+	RzBinDwarfEvaluationResult *result = NULL;
 	Location *loc = RZ_NEW0(Location);
 	if (!loc) {
 		return NULL;
@@ -1424,23 +1428,28 @@ RZ_API RZ_OWN RzBinDwarfLocation *rz_bin_dwarf_location_from_block(
 	if (rz_bin_dwarf_block_empty(block)) {
 		loc->kind = RzBinDwarfLocationKind_EMPTY;
 	} else {
-		RzBinDwarfEvaluationResult *result = RZ_NEW0(RzBinDwarfEvaluationResult);
-		RET_NULL_IF_FAIL(result);
+		result = RZ_NEW0(RzBinDwarfEvaluationResult);
+		ERR_IF_FAIL(result);
 		eval = rz_bin_dwarf_evaluation_new_from_block(&R, dw, unit, die);
 		ERR_IF_FAIL(eval);
 		if (!(rz_bin_dwarf_evaluation_evaluate(eval, result) &&
+			    // eval is freed if RzBinDwarfEvaluationResult_to_loc succeeds
 			    RzBinDwarfEvaluationResult_to_loc(eval, result, loc))) {
 			goto err;
-		};
+		}
 	}
 	return loc;
 err:
-	if (eval && eval->state.kind == EVALUATION_STATE_DECODE_ERROR) {
-		loc->kind = RzBinDwarfLocationKind_DECODE_ERROR;
+	if (eval) {
+		if (eval->state.kind == EVALUATION_STATE_DECODE_ERROR) {
+			loc->kind = RzBinDwarfLocationKind_DECODE_ERROR;
+		}
 	} else {
 		rz_bin_dwarf_location_free(loc);
 		loc = NULL;
 	}
+	rz_bin_dwarf_evaluation_free(eval);
+	RzBinDwarfEvaluationResult_free(result);
 	return loc;
 }
 

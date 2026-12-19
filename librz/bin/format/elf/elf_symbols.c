@@ -98,22 +98,20 @@ static Elf_(Word) get_number_of_symbols_from_section(ELFOBJ *bin) {
 }
 
 static bool is_special_arm_symbol(ELFOBJ *bin, Elf_(Sym) * sym, const char *name) {
-	if (!name) {
+	// ARM/AArch64 mapping symbols are named "$<char>" optionally followed by
+	// ".<suffix>" (e.g. "$t", "$d.realdata"). The ABI specifies STT_NOTYPE, but
+	// some toolchains emit them as STT_FUNC/STT_OBJECT (e.g. Motorola P2K
+	// firmware), so only the name shape and local binding are checked, like
+	// binutils' bfd_is_arm_special_symbol_name() with BFD_ARM_SPECIAL_SYM_TYPE_ANY.
+	if (!name || name[0] != '$' || !name[1]) {
 		return false;
 	}
 
-	if (name[0] != '$') {
+	if (name[2] != '\0' && name[2] != '.') {
 		return false;
 	}
 
-	if (name[1] == 'a' || name[1] == 't' || name[1] == 'd' || name[1] == 'x') {
-		return (name[2] == '\0' || name[2] == '.') &&
-			ELF_ST_TYPE(sym->st_info) == STT_NOTYPE &&
-			ELF_ST_BIND(sym->st_info) == STB_LOCAL &&
-			ELF_ST_VISIBILITY(sym->st_info) == STV_DEFAULT;
-	}
-
-	return false;
+	return ELF_ST_BIND(sym->st_info) == STB_LOCAL;
 }
 
 static bool is_special_symbol(ELFOBJ *bin, Elf_(Sym) * sym, const char *name) {
@@ -129,6 +127,11 @@ static bool is_special_symbol(ELFOBJ *bin, Elf_(Sym) * sym, const char *name) {
 static const char *symbol_type_to_str(ELFOBJ *bin, RzBinElfSymbol *ret, Elf_(Sym) * sym) {
 	if (bin && ret && is_special_symbol(bin, sym, ret->name)) {
 		return RZ_BIN_TYPE_SPECIAL_SYM_STR;
+	}
+
+	if (bin && bin->ehdr.e_machine == EM_PARISC && ELF_ST_TYPE(sym->st_info) == STT_PARISC_MILLICODE) {
+		// millicode routines are functions linking through r31
+		return RZ_BIN_TYPE_FUNC_STR;
 	}
 
 	for (size_t i = 0; i < RZ_ARRAY_SIZE(symbol_type_translation_table); i++) {
@@ -222,11 +225,12 @@ static bool convert_elf_symbol_entry(ELFOBJ *bin, struct symbols_segment *segmen
 	if (symbol->st_size == 0 && symbol->st_shndx == SHN_UNDEF && symbol->st_value == 0) {
 		elf_symbol->paddr = elf_symbol->vaddr = UT64_MAX;
 	} else {
+		const ut32 scale = Elf_(rz_bin_elf_addr_scale)(bin);
 		if (Elf_(rz_bin_elf_is_relocatable)(bin) && section) {
-			elf_symbol->paddr = section->offset + symbol->st_value;
+			elf_symbol->paddr = section->offset + (ut64)symbol->st_value * scale;
 			elf_symbol->vaddr = Elf_(rz_bin_elf_p2v)(bin, elf_symbol->paddr);
 		} else {
-			elf_symbol->vaddr = symbol->st_value;
+			elf_symbol->vaddr = (ut64)symbol->st_value * scale;
 			elf_symbol->paddr = Elf_(rz_bin_elf_v2p)(bin, elf_symbol->vaddr);
 		}
 	}
@@ -302,6 +306,10 @@ static bool get_dynamic_elf_symbols(ELFOBJ *bin, RzVector /*<RzBinElfSymbol>*/ *
 		return true;
 	}
 
+	if (!entry_size) {
+		return true;
+	}
+
 	ut64 offset = Elf_(rz_bin_elf_v2p)(bin, addr);
 	if (offset == UT64_MAX) {
 		return true;
@@ -365,6 +373,9 @@ static bool get_section_elf_symbols(ELFOBJ *bin, RzVector /*<RzBinElfSymbol>*/ *
 
 static bool get_gnu_debugdata_elf_symbols(ELFOBJ *bin, RzVector /*<RzBinElfSymbol>*/ *result, RzBinElfSymbolFilter filter, HtUU *set) {
 	// Get symbols from .gnu_debugdata according to https://sourceware.org/gdb/onlinedocs/gdb/MiniDebugInfo.html
+	if (bin->is_gnu_debugdata) {
+		return false;
+	}
 	bool res = false;
 	const RzBinElfSection *gnu_debugdata = Elf_(rz_bin_elf_get_section_with_name)(bin, ".gnu_debugdata");
 	if (!gnu_debugdata) {
@@ -390,7 +401,7 @@ static bool get_gnu_debugdata_elf_symbols(ELFOBJ *bin, RzVector /*<RzBinElfSymbo
 		.loadaddr = 0,
 		.elf_load_sections = true,
 	};
-	ELFOBJ *debug_data_bin = Elf_(rz_bin_elf_new_buf)(dec_buf, &obj_opts);
+	ELFOBJ *debug_data_bin = Elf_(rz_bin_elf_new_gnu_debugdata_buf)(dec_buf, &obj_opts);
 	if (!debug_data_bin) {
 		goto dec_buf_err;
 	}
@@ -417,10 +428,11 @@ static bool get_gnu_debugdata_elf_symbols(ELFOBJ *bin, RzVector /*<RzBinElfSymbo
 			continue;
 		}
 
-		rz_vector_push(result, sym);
+		RzBinElfSymbol sym_cpy = *sym;
+		sym_cpy.name = rz_str_dup(sym->name);
+		rz_vector_push(result, &sym_cpy);
 	}
-	// The ownership has been moved to `result`, no need to free the elements.
-	debug_symbols->len = 0;
+
 	res = true;
 
 	ht_sp_free(name_set);

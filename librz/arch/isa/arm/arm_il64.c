@@ -1262,6 +1262,7 @@ static RzILOpEffect *ldr(cs_insn *insn) {
 	}
 	RzILOpEffect *eff1 = load_effect(loadsz, is_signed, dst_reg, addr);
 	if (!eff1) {
+		rz_il_op_effect_free(eff);
 		return NULL;
 	}
 	eff = eff ? SEQ2(eff, eff1) : eff1;
@@ -1838,7 +1839,7 @@ static RzILOpEffect *mov(cs_insn *insn) {
 #else
 	RzILOpBitVector *src = NULL;
 	if ((insn->alias_id == AARCH64_INS_ALIAS_MOV || insn->alias_id == AARCH64_INS_ALIAS_MOVZ) &&
-		(REGID(1) == AARCH64_REG_XZR || REGID(1) == AARCH64_REG_WZR)) {
+		ISREG(1) && (REGID(1) == AARCH64_REG_XZR || REGID(1) == AARCH64_REG_WZR)) {
 		// Sometimes regs are ORed with the zero register for the MOV alias.
 		// Sometimes not.
 		src = ARG(2, &bits);

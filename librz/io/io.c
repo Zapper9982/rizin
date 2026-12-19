@@ -113,7 +113,6 @@ RZ_API RzIO *rz_io_new(void) {
 
 RZ_API RzIO *rz_io_init(RzIO *io) {
 	rz_return_val_if_fail(io, NULL);
-	io->addrbytes = 1;
 	rz_io_desc_init(io);
 	rz_skyline_init(&io->map_skyline);
 	rz_io_map_init(io);
@@ -401,7 +400,7 @@ RZ_API RZ_OWN RzBuffer *rz_io_nread_at_new_buf(RZ_NONNULL RzIO *io, ut64 addr, s
  * \param buf The buffer to read the data for writing.
  * \param len The number of bytes to write.
  * \return true The write was successful.
- * \return false The write as unsucessful or \p len was less then 1.
+ * \return false The write was unsuccessful or \p len was less than 1.
  */
 RZ_API bool rz_io_write_at(RzIO *io, ut64 addr, const ut8 *buf, size_t len) {
 	int i;
@@ -608,6 +607,7 @@ RZ_API void rz_io_bind(RzIO *io, RzIOBind *bnd) {
 	bnd->open_at = rz_io_open_at;
 	bnd->close = rz_io_fd_close;
 	bnd->read_at = rz_io_read_at_mapped;
+	bnd->nread_at = rz_io_nread_at;
 	bnd->write_at = rz_io_write_at;
 	bnd->system = rz_io_system;
 	bnd->fd_open = rz_io_fd_open;

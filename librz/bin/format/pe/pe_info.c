@@ -6,6 +6,12 @@
 #include <rz_util/rz_set.h>
 #include "pe.h"
 
+#ifdef RZ_BIN_PE64
+#define pe_buf_read_pointer_offset(b, o, p) rz_buf_read_le64_offset(b, o, p)
+#else
+#define pe_buf_read_pointer_offset(b, o, p) rz_buf_read_le32_offset(b, o, p)
+#endif
+
 static inline int is_thumb(RzBinPEObj *bin) {
 	return bin->nt_headers->optional_header.AddressOfEntryPoint & 1;
 }
@@ -21,8 +27,73 @@ static inline int is_arm(RzBinPEObj *bin) {
 	return 0;
 }
 
-bool PE_(rz_bin_pe_has_canary)(const RzBinPEObj *bin) {
-	return bin->has_canary;
+static bool read_image_load_config_code_integrity(RzBuffer *b, ut64 *offset, PE_(image_load_config_code_integrity) * code_integrity) {
+	return rz_buf_read_le16_offset(b, offset, &code_integrity->Flags) &&
+		rz_buf_read_le16_offset(b, offset, &code_integrity->Catalog) &&
+		rz_buf_read_le32_offset(b, offset, &code_integrity->CatalogOffset) &&
+		rz_buf_read_le32_offset(b, offset, &code_integrity->Reserved);
+}
+
+static bool read_image_load_config_directory(RzBuffer *b, ut64 offset, PE_(image_load_config_directory) * config_dir) {
+	return rz_buf_read_le32_offset(b, &offset, &config_dir->Size) &&
+		rz_buf_read_le32_offset(b, &offset, &config_dir->TimeDateStamp) &&
+		rz_buf_read_le16_offset(b, &offset, &config_dir->MajorVersion) &&
+		rz_buf_read_le16_offset(b, &offset, &config_dir->MinorVersion) &&
+		rz_buf_read_le32_offset(b, &offset, &config_dir->GlobalFlagsClear) &&
+		rz_buf_read_le32_offset(b, &offset, &config_dir->GlobalFlagsSet) &&
+		rz_buf_read_le32_offset(b, &offset, &config_dir->CriticalSectionDefaultTimeout) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->DeCommitFreeBlockThreshold) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->DeCommitTotalFreeThreshold) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->LockPrefixTable) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->MaximumAllocationSize) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->VirtualMemoryThreshold) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->ProcessAffinityMask) &&
+		rz_buf_read_le32_offset(b, &offset, &config_dir->ProcessHeapFlags) &&
+		rz_buf_read_le16_offset(b, &offset, &config_dir->CSDVersion) &&
+		rz_buf_read_le16_offset(b, &offset, &config_dir->DependentLoadFlags) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->EditList) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->SecurityCookie) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->SEHandlerTable) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->SEHandlerCount) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardCFCheckFunction) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardCFCheckDispatch) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardCFFunctionTable) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardCFFunctionCount) &&
+		rz_buf_read_le32_offset(b, &offset, &config_dir->GuardFlags) &&
+		read_image_load_config_code_integrity(b, &offset, &config_dir->CodeIntegrity) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardAddressTakenIatEntryTable) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardAddressTakenIatEntryCount) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardLongJumpTargetTable) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardLongJumpTargetCount) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->DynamicValueRelocTable) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->CHPEMetadataPointer) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardRFFailureRoutine) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardRFFailureRoutineFunctionPointer) &&
+		rz_buf_read_le32_offset(b, &offset, &config_dir->DynamicValueRelocTableOffset) &&
+		rz_buf_read_le16_offset(b, &offset, &config_dir->DynamicValueRelocTableSection) &&
+		rz_buf_read_le16_offset(b, &offset, &config_dir->Reserved2) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardRFVerifyStackPointerFunctionPointer) &&
+		rz_buf_read_le32_offset(b, &offset, &config_dir->HotPatchTableOffset) &&
+		rz_buf_read_le32_offset(b, &offset, &config_dir->Reserved3) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->EnclaveConfigurationPointer) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->VolatileMetadataPointer) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardEHContinuationTable) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardEHContinuationCount) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardXFGCheckFunctionPointer) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardXFGDispatchFunctionPointer) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->GuardXFGTableDispatchFunctionPointer) &&
+		pe_buf_read_pointer_offset(b, &offset, &config_dir->CastGuardOsDeterminedFailureMode);
+}
+
+bool PE_(rz_bin_pe_has_canary)(RzBinPEObj *bin) {
+	PE_(image_load_config_directory)
+	config_dir = { 0 };
+	ut64 load_cfg_va = bin->data_directory[PE_IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
+	ut64 load_cfg_pa = PE_(bin_pe_rva_to_paddr)(bin, load_cfg_va);
+	if (!read_image_load_config_directory(bin->b, load_cfg_pa, &config_dir)) {
+		return false;
+	}
+	return config_dir.SecurityCookie;
 }
 
 // TODO: make it const! like in elf
@@ -274,7 +345,7 @@ static ut64 buf_fwd_checksum(const ut8 *buf, ut64 size, void *user) {
 	checksum_ctx *ctx = user;
 	ut64 computed_cs = *ctx->computed_cs;
 	ut64 i;
-	for (i = 0; i < size; i += 4) {
+	for (i = 0; i + 4 <= size; i += 4) {
 		ut32 cur = rz_read_at_ble32(buf, i, ctx->big_endian);
 
 		computed_cs = (computed_cs & 0xFFFFFFFF) + cur + (computed_cs >> 32);
@@ -282,55 +353,45 @@ static ut64 buf_fwd_checksum(const ut8 *buf, ut64 size, void *user) {
 			computed_cs = (computed_cs & 0xFFFFFFFF) + (computed_cs >> 32);
 		}
 	}
-	*ctx->computed_cs = computed_cs;
-	return i;
-}
-
-int PE_(bin_pe_get_actual_checksum)(RzBinPEObj *bin) {
-	size_t i, j, checksum_offset = 0;
-	ut64 computed_cs = 0;
-	int remaining_bytes;
-	int shift;
-	ut32 cur;
-	if (!bin || !bin->nt_header_offset) {
-		return 0;
-	}
-	const size_t buf_sz = 0x1000;
-	ut32 *buf = malloc(buf_sz);
-	if (!buf) {
-		return 0;
-	}
-	if (rz_buf_read_at(bin->b, 0, (ut8 *)buf, buf_sz) < 0) {
-		free(buf);
-		return 0;
-	}
-	checksum_offset = bin->nt_header_offset + 4 + sizeof(PE_(image_file_header)) + 0x40;
-	checksum_ctx ctx = { &computed_cs, bin->big_endian };
-	rz_buf_fwd_scan(bin->b, 0, checksum_offset, buf_fwd_checksum, &ctx);
-	rz_buf_fwd_scan(bin->b, checksum_offset + 4, bin->size - checksum_offset - 4 - bin->size % 4, buf_fwd_checksum, &ctx);
-
-	// add resultant bytes to checksum
-	remaining_bytes = bin->size % 4;
-	i = bin->size - remaining_bytes;
-	if (remaining_bytes != 0) {
-		ut8 tmp;
-		if (!rz_buf_read8_at(bin->b, i, &tmp)) {
-			return 0;
-		}
-		cur = tmp;
-
-		shift = 8;
-		for (j = 1; j < remaining_bytes; j++, shift += 8) {
-			if (!rz_buf_read8_at(bin->b, i + j, &tmp)) {
-				return 0;
-			}
-			cur |= tmp << shift;
+	if (i < size) {
+		ut32 cur = 0;
+		for (ut64 j = 0; i + j < size; j++) {
+			cur |= (ut32)buf[i + j] << (j * 8);
 		}
 		computed_cs = (computed_cs & 0xFFFFFFFF) + cur + (computed_cs >> 32);
 		if (computed_cs >> 32) {
 			computed_cs = (computed_cs & 0xFFFFFFFF) + (computed_cs >> 32);
 		}
+		i = size;
 	}
+	*ctx->computed_cs = computed_cs;
+	return i;
+}
+
+int PE_(bin_pe_get_actual_checksum)(RzBinPEObj *bin) {
+#define PE_NT_SIGNATURE_SIZE       sizeof(ut32)
+#define PE_OPT_HEADER_CHECKSUM_OFF 0x40
+#define PE_CHECKSUM_FIELD_SIZE     sizeof(ut32)
+	ut64 computed_cs = 0;
+	if (!bin || !bin->nt_header_offset) {
+		return 0;
+	}
+	const ut64 checksum_rel_off = PE_NT_SIGNATURE_SIZE + sizeof(PE_(image_file_header)) + PE_OPT_HEADER_CHECKSUM_OFF;
+	if (UT64_ADD_OVFCHK(bin->nt_header_offset, checksum_rel_off)) {
+		return 0;
+	}
+	const ut64 checksum_offset = bin->nt_header_offset + checksum_rel_off;
+	if (UT64_ADD_OVFCHK(checksum_offset, PE_CHECKSUM_FIELD_SIZE) ||
+		checksum_offset + PE_CHECKSUM_FIELD_SIZE > bin->size) {
+		return 0;
+	}
+	checksum_ctx ctx = { &computed_cs, bin->big_endian };
+	rz_buf_fwd_scan(bin->b, 0, checksum_offset, buf_fwd_checksum, &ctx);
+	rz_buf_fwd_scan(bin->b, checksum_offset + PE_CHECKSUM_FIELD_SIZE,
+		bin->size - checksum_offset - PE_CHECKSUM_FIELD_SIZE, buf_fwd_checksum, &ctx);
+#undef PE_NT_SIGNATURE_SIZE
+#undef PE_OPT_HEADER_CHECKSUM_OFF
+#undef PE_CHECKSUM_FIELD_SIZE
 
 	// 32bits -> 16bits
 	computed_cs = (computed_cs & 0xFFFF) + (computed_cs >> 16);
@@ -339,7 +400,6 @@ int PE_(bin_pe_get_actual_checksum)(RzBinPEObj *bin) {
 
 	// add filesize
 	computed_cs += bin->size;
-	free(buf);
 	return computed_cs;
 }
 

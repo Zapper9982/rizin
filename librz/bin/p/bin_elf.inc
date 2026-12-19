@@ -15,6 +15,7 @@
 #include "../i/private.h"
 #include "elf/elf.h"
 #include "elf/glibc_elf.h"
+#include "rz_vector.h"
 #include <rz_analysis.h>
 #include <rz_util/ht_uu.h>
 
@@ -149,6 +150,132 @@ static RzBinAddr *binsym(RzBinFile *bf, RzBinSpecialSymbol sym) {
 	return rz_bin_addr_new_from_paddr(bin, paddr);
 }
 
+static bool parisc_in_text(ELFOBJ *bin, ut64 vaddr) {
+	RzBinElfSection *section;
+	rz_bin_elf_foreach_sections(bin, section) {
+		if (section->is_valid && (section->flags & SHF_EXECINSTR) &&
+			vaddr >= section->rva && vaddr - section->rva < section->size) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/// The raw ELF symbol value remains the descriptor address for relocations.
+static ut64 parisc64_function_address(ELFOBJ *bin, ut64 ptr) {
+	ut64 offset = Elf_(rz_bin_elf_parisc64_entry_word)(bin, ptr);
+	Elf_(Addr) entry;
+	if (offset != UT64_MAX && Elf_(rz_bin_elf_read_addr)(bin, &offset, &entry) && parisc_in_text(bin, entry)) {
+		return entry;
+	}
+	return ptr;
+}
+
+/**
+ * \brief Get the code address of a PA-RISC constructor or destructor.
+ *
+ * Narrow-mode pointers use bit 1 to tag descriptors. Shared objects may
+ * fill their entry word from a local addend or a defined dynamic symbol.
+ */
+static ut64 parisc_plabel_target(ELFOBJ *bin, ut64 ptr) {
+	if (bin->ehdr.e_machine != EM_PARISC) {
+		return ptr;
+	}
+	if (sizeof(Elf_(Addr)) == 8) {
+		return parisc64_function_address(bin, ptr);
+	}
+	if (!(ptr & 2)) {
+		return ptr;
+	}
+	ut64 desc = ptr & ~(ut64)3;
+	RzBinElfReloc *reloc;
+	rz_bin_elf_foreach_relocs(bin, reloc) {
+		if (reloc->vaddr != desc || reloc->type != R_PARISC_IPLT) {
+			continue;
+		}
+		if (!reloc->sym) {
+			return reloc->addend;
+		}
+		if (!Elf_(rz_bin_elf_get_import)(bin, reloc->sym)) {
+			RzBinElfSymbol *symbol = Elf_(rz_bin_elf_get_symbol)(bin, reloc->sym);
+			if (symbol && symbol->vaddr != UT64_MAX) {
+				return (ut32)(symbol->vaddr + reloc->addend);
+			}
+		}
+		return UT64_MAX;
+	}
+	ut64 offset = Elf_(rz_bin_elf_v2p)(bin, desc);
+	Elf_(Addr) target;
+	if (offset == UT64_MAX || !Elf_(rz_bin_elf_read_addr)(bin, &offset, &target) || !target) {
+		return ptr;
+	}
+	return target;
+}
+
+static void parisc_add_plabel_symbol(ELFOBJ *bin, RzSetU *known, ut64 vaddr, RzPVector /*<RzBinSymbol *>*/ *result) {
+	if (rz_set_u_contains(known, vaddr) || !parisc_in_text(bin, vaddr)) {
+		return;
+	}
+	RzBinSymbol *symbol = RZ_NEW0(RzBinSymbol);
+	if (!symbol) {
+		return;
+	}
+	symbol->name = rz_str_newf("func.%08" PFMT64x, vaddr);
+	symbol->vaddr = vaddr;
+	symbol->paddr = Elf_(rz_bin_elf_v2p)(bin, vaddr);
+	symbol->forwarder = "NONE";
+	symbol->bind = RZ_BIN_BIND_LOCAL_STR;
+	symbol->type = RZ_BIN_TYPE_FUNC_STR;
+	symbol->ordinal = rz_pvector_len(result);
+	symbol->bits = bin->bits;
+	if (!symbol->name || !rz_pvector_push(result, symbol)) {
+		rz_bin_symbol_free(symbol);
+		return;
+	}
+	rz_set_u_add(known, vaddr);
+}
+
+/**
+ * \brief Add the local functions behind PA-RISC plabels as symbols, as code
+ * may reach them only through their descriptors.
+ *
+ * The descriptors of function and gp start .plt, written by the linker in
+ * executables and by IPLT relocs without a symbol in shared objects.
+ */
+static void parisc_add_plabel_symbols(ELFOBJ *bin, RzPVector /*<RzBinSymbol *>*/ *result) {
+	if (bin->ehdr.e_machine != EM_PARISC || sizeof(Elf_(Addr)) != 4) {
+		return;
+	}
+	RzSetU *known = rz_set_u_new();
+	if (!known) {
+		return;
+	}
+	void **it;
+	rz_pvector_foreach (result, it) {
+		rz_set_u_add(known, ((RzBinSymbol *)*it)->vaddr);
+	}
+	RzBinElfReloc *reloc;
+	rz_bin_elf_foreach_relocs(bin, reloc) {
+		if (reloc->type == R_PARISC_IPLT && !reloc->sym) {
+			parisc_add_plabel_symbol(bin, known, reloc->addend, result);
+		}
+	}
+	RzBinElfSection *plt = Elf_(rz_bin_elf_get_section_with_name)(bin, ".plt");
+	if (plt && plt->is_valid && bin->elfctx && bin->elfctx->got_addr != ELF_ADDR_MAX) {
+		for (ut64 pos = 0; pos + 2 * sizeof(Elf_(Addr)) <= plt->size; pos += 2 * sizeof(Elf_(Addr))) {
+			ut64 offset = plt->offset + pos;
+			Elf_(Addr) function, gp;
+			if (!Elf_(rz_bin_elf_read_addr)(bin, &offset, &function) || !Elf_(rz_bin_elf_read_addr)(bin, &offset, &gp)) {
+				break;
+			}
+			if (gp == bin->elfctx->got_addr) {
+				parisc_add_plabel_symbol(bin, known, function, result);
+			}
+		}
+	}
+	rz_set_u_free(known);
+}
+
 static void add_constructor(ELFOBJ *bin, ut64 addr, ut64 size, int type, RzPVector /*<RzBinAddr *>*/ *result) {
 	ut64 constructor_offset = Elf_(rz_bin_elf_v2p)(bin, addr);
 	if (constructor_offset == UT64_MAX) {
@@ -170,7 +297,12 @@ static void add_constructor(ELFOBJ *bin, ut64 addr, ut64 size, int type, RzPVect
 			continue;
 		}
 
-		RzBinAddr *tmp = rz_bin_addr_new_from_vaddr(bin, vaddr);
+		ut64 target = parisc_plabel_target(bin, vaddr);
+		if (target == UT64_MAX) {
+			pos += sizeof(Elf_(Addr));
+			continue;
+		}
+		RzBinAddr *tmp = rz_bin_addr_new_from_vaddr(bin, target);
 		if (!tmp) {
 			break;
 		}
@@ -360,11 +492,15 @@ static void destroy(RzBinFile *bf) {
 }
 
 static int get_file_type(RzBinFile *bf) {
-	struct Elf_(rz_bin_elf_obj_t) *obj = bf->o->bin_obj;
-	char *type = Elf_(rz_bin_elf_get_file_type(obj));
-	int res = type ? ((!strncmp(type, "CORE", 4)) ? RZ_BIN_TYPE_CORE : RZ_BIN_TYPE_DEFAULT) : -1;
-	free(type);
-	return res;
+	ELFOBJ *bin = rz_bin_file_get_elf(bf);
+	switch (bin->ehdr.e_type) {
+	case ET_REL:
+		return RZ_BIN_TYPE_REL;
+	case ET_CORE:
+		return RZ_BIN_TYPE_CORE;
+	default:
+		return RZ_BIN_TYPE_DEFAULT;
+	}
 }
 
 static char *regstate(RzBinFile *bf) {
@@ -432,6 +568,22 @@ static bool is_wordable_section(const char *name) {
 		return true;
 	}
 	return false;
+}
+
+/**
+ * \brief True for sections that hold Procedure Linkage Table stubs.
+ *
+ * Covers the architecture-independent names (.plt, .plt.got, .plt.sec, .iplt)
+ * and the MIPS-specific .MIPS.stubs. The GOT-side helper section .got.plt is
+ * intentionally excluded as it holds data, not stubs; callers additionally
+ * gate on SHF_EXECINSTR so only the executable stub section is marked.
+ */
+static bool is_plt_section(const char *name) {
+	return !strcmp(name, ".plt") ||
+		!strcmp(name, ".plt.got") ||
+		!strcmp(name, ".plt.sec") ||
+		!strcmp(name, ".iplt") ||
+		!strcmp(name, ".MIPS.stubs");
 }
 
 static RzBinElfNoteFile *note_file_for_load_segment(ELFOBJ *obj, Elf_(Phdr) * phdr) {
@@ -604,12 +756,12 @@ static ut64 get_got_addr(ELFOBJ *bin) {
 
 	RzBinElfSection *section = Elf_(rz_bin_elf_get_section_with_name)(bin, ".got");
 	if (section) {
-		return section->offset;
+		return section->rva;
 	}
 
 	section = Elf_(rz_bin_elf_get_section_with_name)(bin, ".got.plt");
 	if (section) {
-		return section->offset;
+		return section->rva;
 	}
 
 	return 0;
@@ -626,25 +778,13 @@ static ut64 get_got_addr(ELFOBJ *bin) {
  * the symbol has no indirection in the GOT.
  */
 RZ_IPI ut64 Elf_(rz_bin_get_reloc_sym_offset_in_got)(RZ_NONNULL ELFOBJ *bin, ut64 sym_id) {
-	RzBinElfSection *got = Elf_(rz_bin_elf_get_section_with_name)(bin, ".got");
-	if (!got) {
-		got = Elf_(rz_bin_elf_get_section_with_name)(bin, ".got.plt");
-		if (!got) {
-			return UT64_MAX;
-		}
+	rz_return_val_if_fail(bin, UT64_MAX);
+	bool found = false;
+	ut64 offset = ht_uu_find(bin->got_sym_id_off, sym_id, &found);
+	if (!found) {
+		return UT64_MAX;
 	}
-	// Search all entries of the GOT for the matching symbol id.
-	RzBinElfReloc *reloc;
-	rz_bin_elf_foreach_relocs(bin, reloc) {
-		if (!RZ_BETWEEN(got->rva, reloc->vaddr, got->rva + got->size)) {
-			// Not a GOT entry.
-			continue;
-		}
-		if (sym_id == reloc->sym) {
-			return reloc->offset;
-		}
-	}
-	return UT64_MAX;
+	return offset;
 }
 
 static void patch_relocs_obj(ELFOBJ *bin, ut64 baddr, RzBuffer *patch_buf) {
@@ -672,7 +812,7 @@ static void patch_relocs_obj(ELFOBJ *bin, ut64 baddr, RzBuffer *patch_buf) {
 	}
 	RzBinElfReloc *reloc;
 	ut64 got_addr = get_got_addr(bin);
-	ut64 mips_AHL = 0;
+	Elf_(rz_bin_elf_relocs_read_addends)(bin);
 
 	rz_bin_elf_foreach_relocs(bin, reloc) {
 		ut64 sym_addr = 0;
@@ -685,8 +825,9 @@ static void patch_relocs_obj(ELFOBJ *bin, ut64 baddr, RzBuffer *patch_buf) {
 				RzBinElfSymbol *symbol = Elf_(rz_bin_elf_get_symbol)(bin, reloc->sym);
 				if (symbol) {
 					sym_addr = symbol->vaddr;
-					if (Elf_(rz_bin_elf_is_arm_binary_supporting_thumb)(bin) && Elf_(rz_bin_elf_is_thumb_addr)(sym_addr)) {
+					if (Elf_(rz_bin_elf_is_arm_binary_supporting_thumb)(bin) && RZ_STR_EQ(symbol->type, RZ_BIN_TYPE_FUNC_STR) && Elf_(rz_bin_elf_is_thumb_addr)(sym_addr)) {
 						Elf_(rz_bin_elf_fix_arm_thumb_addr)(&sym_addr);
+						reloc->thumb = 1;
 					}
 					sym_size = symbol->size;
 				} else {
@@ -694,12 +835,45 @@ static void patch_relocs_obj(ELFOBJ *bin, ut64 baddr, RzBuffer *patch_buf) {
 				}
 			}
 		}
-		Elf_(rz_bin_elf_patch_relocation)(bin, reloc, sym_addr, sym_size, baddr, sym_addr, got_addr, &mips_AHL);
+		Elf_(rz_bin_elf_patch_relocation)(bin, reloc, sym_addr, sym_size, baddr, sym_addr, got_addr);
 		reloc->target_vaddr = sym_addr;
 	}
 	rz_bin_reloc_target_builder_free(targets);
 	// from now on, all writes should propagate through to the actual file
 	rz_buf_sparse_set_write_mode(bin->buf_patched, RZ_BUF_SPARSE_WRITE_MODE_THROUGH);
+}
+
+static void fill_got_sym_id_off_map(ELFOBJ *obj) {
+	RzBinElfReloc *reloc;
+	if (ht_uu_size(obj->got_sym_id_off) > 0) {
+		// Already loaded by another ELF plugin callback.
+		return;
+	}
+	// Both GOT sections use the same base in relocation formulas.
+	ut64 got_addr = get_got_addr(obj);
+	// Fill symbol id -> GOT offset map.
+	RzBinElfSection *got = Elf_(rz_bin_elf_get_section_with_name)(obj, ".got");
+	if (got) {
+		rz_bin_elf_foreach_relocs(obj, reloc) {
+			if (reloc->vaddr < got->rva || reloc->vaddr - got->rva >= got->size) {
+				// Not a GOT entry.
+				continue;
+			}
+			ht_uu_insert(obj->got_sym_id_off, reloc->sym, reloc->vaddr - got_addr);
+		}
+	}
+
+	got = Elf_(rz_bin_elf_get_section_with_name)(obj, ".got.plt");
+	if (!got) {
+		return;
+	}
+	rz_bin_elf_foreach_relocs(obj, reloc) {
+		if (reloc->vaddr < got->rva || reloc->vaddr - got->rva >= got->size) {
+			// Not a GOT entry.
+			continue;
+		}
+		ht_uu_insert(obj->got_sym_id_off, reloc->sym, reloc->vaddr - got_addr);
+	}
 }
 
 static void patch_relocs(RzBinFile *bf, ELFOBJ *bin) {
@@ -721,6 +895,7 @@ static RzPVector /*<RzBinVirtualFile *>*/ *virtual_files(RzBinFile *bf) {
 	if (!obj) {
 		return r;
 	}
+	fill_got_sym_id_off_map(obj);
 	patch_relocs(bf, obj);
 	// virtual file for reloc targets (where the relocs will point into)
 	ut64 rtmsz = reloc_targets_vfile_size(bf, obj);
@@ -796,6 +971,15 @@ static RzPVector /*<RzBinSection *>*/ *sections_obj(ELFOBJ *obj, size_t psize) {
 		} else if (!strcmp(ptr->name, "C")) {
 			ptr->is_data = true;
 		}
+		// String tables (e.g. .dynstr) and sections explicitly flagged with
+		// SHF_STRINGS hold NUL-terminated strings, not code. When such a
+		// section is mapped into memory (SHF_ALLOC) mark it so the string
+		// search picks up its contents (iz) and the disassembler renders it
+		// as strings instead of trying to decode it as instructions.
+		if ((section->flags & SHF_ALLOC) &&
+			(section->type == SHT_STRTAB || (section->flags & SHF_STRINGS))) {
+			ptr->has_strings = true;
+		}
 		if (is_wordable_section(ptr->name)) {
 			ptr->layout.type = RZ_META_TYPE_DATA;
 			ptr->layout.element_size = sizeof(Elf_(Addr));
@@ -805,7 +989,15 @@ static RzPVector /*<RzBinSection *>*/ *sections_obj(ELFOBJ *obj, size_t psize) {
 		ptr->vsize = section->size;
 		ptr->paddr = section->offset;
 		ptr->vaddr = section->rva;
-		ptr->type = section->type;
+		// Mark executable PLT stub sections (.plt, .MIPS.stubs, ...) with a
+		// Rizin-internal pseudo type so `iS` reports them as PLT instead of the
+		// generic PROGBITS. The SHF_EXECINSTR check keeps data sections such as
+		// .got.plt from being misclassified.
+		if (is_plt_section(ptr->name) && (section->flags & SHF_EXECINSTR)) {
+			ptr->type = RZ_BIN_ELF_SECTION_TYPE_PLT;
+		} else {
+			ptr->type = section->type;
+		}
 		ptr->flags = section->flags;
 		ptr->perm = section_perms_from_flags(section->flags);
 		rz_pvector_push(ret, ptr);
@@ -896,6 +1088,20 @@ static RzPVector /*<RzBinSection *>*/ *sections_obj(ELFOBJ *obj, size_t psize) {
 		ptr->vsize = ehdr_size;
 		ptr->perm = RZ_PERM_RW;
 		ptr->is_segment = true;
+		/*
+		 * The ELF header is data, never code. Some binaries (for
+		 * example prelinked ones) have the entry point pointing exactly
+		 * at the beginning of the file (see issue #1729), which makes
+		 * the analysis disassemble the header itself as code and spread
+		 * garbage functions over it.
+		 * The meta is only set when the entry point resolves to the
+		 * very beginning of the file.
+		 **/
+		if (ehdr_size > 0 && Elf_(rz_bin_elf_get_entry_offset)(obj) == 0) {
+			ptr->layout.type = RZ_META_TYPE_DATA;
+			ptr->layout.element_size = ehdr_size;
+			ptr->layout.count = 1;
+		}
 		rz_pvector_push(ret, ptr);
 	}
 
@@ -922,6 +1128,14 @@ static RzPVector /*<RzBinSymbol *>*/ *symbols_obj(void *elf_obj) {
 			return NULL;
 		}
 
+		if (sizeof(Elf_(Addr)) == 8 && bin->ehdr.e_machine == EM_PARISC &&
+			RZ_STR_EQ(tmp->type, RZ_BIN_TYPE_FUNC_STR)) {
+			ut64 entry = parisc64_function_address(bin, tmp->vaddr);
+			if (entry != tmp->vaddr) {
+				tmp->vaddr = entry;
+				tmp->paddr = Elf_(rz_bin_elf_v2p)(bin, entry);
+			}
+		}
 		rz_pvector_push(ret, tmp);
 	}
 
@@ -938,6 +1152,7 @@ static RzPVector /*<RzBinSymbol *>*/ *symbols_obj(void *elf_obj) {
 		rz_pvector_push(ret, tmp);
 	}
 
+	parisc_add_plabel_symbols(bin, ret);
 	return ret;
 }
 
@@ -1027,40 +1242,31 @@ static void lookup_symbols(RzBinFile *bf, RzBinInfo *ret) {
 	RzPVector *symbols_vec = symbols(bf);
 	void **iter;
 	RzBinSymbol *symbol;
-	bool is_rust = false;
-	if (symbols_vec) {
-		rz_pvector_foreach (symbols_vec, iter) {
-			symbol = *iter;
-			if (ret->has_canary && is_rust) {
-				break;
-			}
-			if (!strcmp(symbol->name, "_NSConcreteGlobalBlock")) {
-				ret->lang = (ret->lang && !strcmp(ret->lang, "c++")) ? "c++ blocks ext." : "c blocks ext.";
-			}
-			if (!ret->has_canary) {
-				if (strstr(symbol->name, "__stack_chk_fail") || strstr(symbol->name, "__stack_smash_handler")) {
-					ret->has_canary = true;
-				}
-			}
-			if (!is_rust && !strcmp(symbol->name, "__rust_oom")) {
-				is_rust = true;
-				ret->lang = "rust";
-			}
-		}
-		rz_pvector_free(symbols_vec);
+	if (!symbols_vec) {
+		return;
 	}
+
+	rz_pvector_foreach (symbols_vec, iter) {
+		symbol = *iter;
+		if (!strcmp(symbol->name, "_NSConcreteGlobalBlock")) {
+			ret->lang = (ret->lang && !strcmp(ret->lang, "c++")) ? "c++ blocks ext." : "c blocks ext.";
+		} else if (!strcmp(symbol->name, "__rust_oom")) {
+			ret->lang = "rust";
+			break;
+		}
+	}
+	rz_pvector_free(symbols_vec);
 }
 
 static void lookup_sections(RzBinFile *bf, RzBinInfo *ret) {
+	if (ret->has_retguard) {
+		return;
+	}
 	RzPVector *sections_vec = sections(bf);
 	void **iter;
 	RzBinSection *section;
-	ret->has_retguard = -1;
 	rz_pvector_foreach (sections_vec, iter) {
 		section = *iter;
-		if (ret->has_retguard != -1) {
-			break;
-		}
 #define RZ_BIN_RANDOMDATA_RETGUARD_SZ 48
 		if (!strcmp(section->name, ".openbsd.randomdata")) {
 			// The retguard cookie adds 8 per return function inst.
@@ -1069,26 +1275,6 @@ static void lookup_sections(RzBinFile *bf, RzBinInfo *ret) {
 		}
 	}
 	rz_pvector_free(sections_vec);
-}
-
-static bool has_sanitizers(RzBinFile *bf) {
-	bool ret = false;
-	RzPVector *imports_vec = imports(bf);
-	if (!imports_vec) {
-		return ret;
-	}
-	void **iter;
-	RzBinImport *import;
-	rz_pvector_foreach (imports_vec, iter) {
-		import = *iter;
-		if (strstr(import->name, "__sanitizer") ||
-			strstr(import->name, "__ubsan")) {
-			ret = true;
-			break;
-		}
-	}
-	rz_pvector_free(imports_vec);
-	return ret;
 }
 
 static RzBinInfo *info(RzBinFile *bf) {
@@ -1111,8 +1297,7 @@ static RzBinInfo *info(RzBinFile *bf) {
 		return NULL;
 	}
 	ret->type = str;
-	ret->has_pi = (strstr(str, "DYN")) ? 1 : 0;
-	ret->has_sanitizers = has_sanitizers(bf);
+	ret->has_pie = (strstr(str, "DYN")) ? 1 : 0;
 	if (!(str = Elf_(rz_bin_elf_get_elf_class)(obj))) {
 		free(ret);
 		return NULL;
@@ -1149,9 +1334,9 @@ static RzBinInfo *info(RzBinFile *bf) {
 	}
 	if ((str = Elf_(rz_bin_elf_get_abi)(obj))) {
 		ret->features = str;
-		if (!ret->has_pi) {
+		if (!ret->has_pie) {
 			// Elf MIPS PIE flag is in features.
-			ret->has_pi = (strstr(str, "pic ")) ? 1 : 0;
+			ret->has_pie = (strstr(str, "pic ")) ? 1 : 0;
 		}
 	}
 

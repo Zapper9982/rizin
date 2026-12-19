@@ -39,8 +39,8 @@ f. foobar @ 0x100001216
 pd 20~foo
 EOF
 EXPECT=<<EOF
-|       ,=< 0x10000120f      7f05           jnle  .foobar              ; main.foobar
-|       |    .foobar:
+| 0x10000120f      7f05           jnle  .foobar                        ; main.foobar
+|  .foobar:
 EOF
 RUN
 
@@ -97,14 +97,13 @@ RUN
 
 NAME=af import
 FILE=bins/mach0/ls-osx-x86_64
-BROKEN=1
 CMDS=<<EOF
 s sym.imp.write
 af
 %v $FS
 EOF
 EXPECT=<<EOF
-before:
+0x6
 EOF
 RUN
 
@@ -291,9 +290,87 @@ afs
 afsj
 EOF
 EXPECT=<<EOF
-void fcn.00013c70(int64_t arg1, int64_t arg2, int64_t arg3);
-{"name":"fcn.00013c70","noreturn":false,"ret":"void","cc":"amd64","args":[{"name":"arg1","type":"int64_t","cc":"rdi"},{"name":"arg2","type":"int64_t","cc":"rsi"},{"name":"arg3","type":"int64_t","cc":"rdx"}]}
+void fcn.00013c70(int64_t arg1 @ rdi, int64_t arg2 @ rsi, int64_t arg3 @ rdx);
+{"name":"fcn.00013c70","noreturn":false,"ret":"void","cc":"amd64","args":[{"name":"arg1","type":"int64_t","cc":"rdi","storage":{"type":"reg","reg":"rdi"}},{"name":"arg2","type":"int64_t","cc":"rsi","storage":{"type":"reg","reg":"rsi"}},{"name":"arg3","type":"int64_t","cc":"rdx","storage":{"type":"reg","reg":"rdx"}}]}
 EOF
+RUN
+
+NAME=afs: argument location, afT: function type
+FILE==
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e analysis.cc=ms
+wx 40534883ec20418bd8e80a00000003c34883c4205bc3cccc2bca8bc1c3
+aa
+afs
+afT
+afsj
+afTj
+EOF
+EXPECT=<<EOF
+void fcn.00000000(int64_t arg1 @ rcx, int64_t arg2 @ rdx, int64_t arg3 @ r8);
+void fcn.00000000(int64_t arg1, int64_t arg2, int64_t arg3);
+{"name":"fcn.00000000","noreturn":false,"ret":"void","cc":"ms","args":[{"name":"arg1","type":"int64_t","cc":"rdi","storage":{"type":"reg","reg":"rcx"}},{"name":"arg2","type":"int64_t","cc":"rsi","storage":{"type":"reg","reg":"rdx"}},{"name":"arg3","type":"int64_t","cc":"rdx","storage":{"type":"reg","reg":"r8"}}]}
+{"name":"fcn.00000000","noreturn":false,"ret":"void","cc":"ms","args":[{"name":"arg1","type":"int64_t","cc":"rdi"},{"name":"arg2","type":"int64_t","cc":"rsi"},{"name":"arg3","type":"int64_t","cc":"rdx"}]}
+EOF
+RUN
+
+NAME=afs: argument location of a signature from the types
+FILE==
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e analysis.cc=ms
+wx 40534883ec20418bd8e80a00000003c34883c4205bc3cccc2bca8bc1c3
+aa
+s 0x18
+afn strlen
+afs
+afvn s arg1
+afs
+afvt s "const char *"
+afs
+afT
+afsj
+EOF
+EXPECT=<<EOF
+size_t strlen(const char *s);
+size_t strlen(const char *s);
+size_t strlen(const char *s @ rcx);
+size_t strlen(const char *s);
+{"name":"strlen","noreturn":false,"ret":"size_t","cc":"ms","args":[{"name":"s","type":"const char *","cc":"rdi","storage":{"type":"reg","reg":"rcx"}}]}
+EOF
+RUN
+
+NAME=afT: set the type it prints
+FILE==
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+e analysis.cc=ms
+wx 40534883ec20418bd8e80a00000003c34883c4205bc3cccc2bca8bc1c3
+aa
+afs "int sum(int a, int b)"
+afT
+afs `afT`
+afT
+afs
+EOF
+EXPECT=<<EOF
+int sum(int a, int b);
+int sum(int a, int b);
+int sum(int a @ rcx, int b @ rdx);
+EOF
+RUN
+
+NAME=afT: no function
+FILE==
+CMDS=<<EOF
+afT
+afTj
+EOF
+EXPECT=
 RUN
 
 NAME=float args afli
@@ -401,10 +478,10 @@ data-xrefs:
 locals: 6
 args: 2
 var void (*anonymous_fcn_0x4d93)() fn @ r12
+arg void *d @ r23
+arg int code @ r24
+var struct _atexit *p @ r27
 var int n @ r28
-arg int code @ r6
-arg void *d @ r7
-var struct _atexit *p @ LOCLIST
 var struct _atexit **lastp @ ...
 var struct _on_exit_args *args @ LOCLIST
 var int i @ LOCLIST
@@ -528,4 +605,150 @@ aaaa
 EOF
 REGEXP_FILTER_ERR=Doesn'tMatterJustShouldCatchSegfaults
 EXPECT_ERR=
+RUN
+
+NAME=afis counts each instruction once
+FILE==
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+wx 554889e5b8000000005dc3
+af
+afis
+afis family
+EOF
+EXPECT=<<EOF
+   2 mov
+   1 pop
+   1 push
+   1 ret
+   5 cpu
+EOF
+RUN
+
+NAME=afisa prints a table without a suffix
+FILE==
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+wx 554889e5b8000000005dc3
+wx 31c0c3 @ 0x10
+af
+af @ 0x10
+afisa
+EOF
+EXPECT=<<EOF
+name               addr mov pop push ret xor 
+---------------------------------------------
+fcn.00000000 0x00000000   2   1    1   1   0
+fcn.00000010 0x00000010   0   0    0   1   1
+EOF
+RUN
+
+NAME=afis and afisa in JSON
+FILE==
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=64
+wx 554889e5b8000000005dc3
+wx 31c0c3 @ 0x10
+af
+af @ 0x10
+afisj
+afisj family
+afisaj
+afisaj type
+EOF
+EXPECT=<<EOF
+{"name":"fcn.00000000","addr":0,"stats":{"mov":2,"pop":1,"push":1,"ret":1}}
+{"name":"fcn.00000000","addr":0,"stats":{"cpu":5}}
+[{"name":"fcn.00000000","addr":0,"stats":{"mov":2,"pop":1,"push":1,"ret":1}},{"name":"fcn.00000010","addr":16,"stats":{"ret":1,"xor":1}}]
+[{"name":"fcn.00000000","addr":0,"stats":{"mov":2,"pop":1,"ret":1,"rpush":1}},{"name":"fcn.00000010","addr":16,"stats":{"ret":1,"xor":1}}]
+EOF
+RUN
+
+NAME=afl., afd, afii and afns in JSON
+FILE==
+CMDS=<<EOF
+e asm.arch=x86
+e asm.bits=32
+wx 5589e583ec088b45088945fc8b45fc85c07402c9c331c0c9c3
+wx 31c0c3 @ 0x20
+af
+af @ 0x20
+afl.j @ 0x21~{.[]\|{offset,name,size}}
+afl.j @ 0x100
+afdj @ 0x6
+afdj @ 0x20
+afiij
+afii imp1
+afiij imp2
+afii
+afnsj @ 0x20
+fs strings
+f str.one @ 0x40
+f str.two @ 0x50
+axs 0x40 @ 0x20
+afnsj @ 0x20
+axs 0x50 @ 0x22
+afnsj @ 0x20
+afns @ 0x20
+afnsj @ 0x100
+_s
+EOF
+EXPECT=<<EOF
+[{"offset":32,"name":"fcn.00000020","size":3}]
+[]
+[{"name":"fcn.00000000","addr":0,"delta":6}]
+[{"name":"fcn.00000020","addr":32,"delta":0}]
+[]
+["imp1","imp2"]
+imp1
+imp2
+[]
+[{"addr":32,"ref":64,"flag":"str.one"}]
+[{"addr":32,"ref":64,"flag":"str.one"},{"addr":34,"ref":80,"flag":"str.two"}]
+0x00000020 0x00000040 str.one
+0x00000022 0x00000050 str.two
+ERROR
+EOF
+EXPECT_ERR=<<EOF
+ERROR: No function found in 0x00000100.
+EOF
+RUN
+
+NAME=afvn fails when the var is not renamed
+FILE=bins/elf/crackme0x00b
+CMDS=<<EOF
+af @ main
+afvn good var_80h @ main
+_s
+afvn var_68h good @ main
+_s
+afvn 1bad good @ main
+_s
+afvn new nosuchvar @ main
+_s
+afvn good good @ main
+_s
+afvn x var_68h @ 0
+_s
+afvl~good,var_68h @ main
+EOF
+EXPECT=<<EOF
+OK
+ERROR
+ERROR
+ERROR
+OK
+ERROR
+var int32_t good @ stack - 0x80
+var int32_t var_68h @ stack - 0x68
+EOF
+EXPECT_ERR=<<EOF
+ERROR: core: var name already in use (var_68h)
+ERROR: core: invalid var name (1bad)
+ERROR: core: cannot find var by name (nosuchvar)
+ERROR: core: cannot find function at 0x00000000
+EOF
 RUN

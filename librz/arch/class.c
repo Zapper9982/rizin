@@ -1,12 +1,8 @@
 // SPDX-FileCopyrightText: 2018 thestr4ng3r <info@florianmaerkl.de>
 // SPDX-License-Identifier: LGPL-3.0-only
 
-#include <rz_analysis.h>
-#include <rz_vector.h>
+#include "analysis_private.h"
 #include <rz_util/rz_graph_drawable.h>
-#include <rz_util/rz_table.h>
-#include "../include/rz_analysis.h"
-#include "../include/rz_util/rz_graph.h"
 
 static void rz_analysis_class_base_delete_class(RzAnalysis *analysis, const char *class_name);
 static void rz_analysis_class_method_delete_class(RzAnalysis *analysis, const char *class_name);
@@ -55,10 +51,10 @@ static const char *attr_type_id(RzAnalysisClassAttrType attr_type) {
 }
 
 RZ_API void rz_analysis_class_recover_from_rzbin(RzAnalysis *analysis) {
-	rz_cons_break_push(NULL, NULL);
+	rz_interrupt_break_push(analysis->intr, NULL, NULL);
 	RzBinObject *bin_obj = rz_bin_cur_object(analysis->binb.bin);
 	if (!bin_obj) {
-		rz_cons_break_pop();
+		rz_interrupt_break_pop(analysis->intr);
 		return;
 	}
 	const RzPVector *classes = rz_bin_object_get_classes(bin_obj);
@@ -67,7 +63,7 @@ RZ_API void rz_analysis_class_recover_from_rzbin(RzAnalysis *analysis) {
 		RzBinClass *class;
 		rz_pvector_foreach (classes, iter_class) {
 			class = *iter_class;
-			if (rz_cons_is_breaked()) {
+			if (rz_interrupt_is_breaked(analysis->intr)) {
 				break;
 			}
 			if (!rz_analysis_class_exists(analysis, class->name)) {
@@ -79,7 +75,7 @@ RZ_API void rz_analysis_class_recover_from_rzbin(RzAnalysis *analysis) {
 			}
 		}
 	}
-	rz_cons_break_pop();
+	rz_interrupt_break_pop(analysis->intr);
 }
 
 RZ_API RzAnalysisClassErr rz_analysis_class_create(RzAnalysis *analysis, const char *name) {
@@ -543,32 +539,32 @@ static char *flagname_attr(const char *attr_type, const char *class_name, const 
 }
 
 static void rz_analysis_class_set_flag(RzAnalysis *analysis, const char *name, ut64 addr, ut32 size) {
-	if (!name || !analysis->flg_class_set) {
+	if (!name || !analysis->cb.flg_class_set) {
 		return;
 	}
-	analysis->flg_class_set(analysis->flb.f, name, addr, size);
+	analysis->cb.flg_class_set(analysis->flb.f, name, addr, size);
 }
 
 static void rz_analysis_class_unset_flag(RzAnalysis *analysis, const char *name) {
-	if (!name || !analysis->flb.unset_name || !analysis->flg_class_get) {
+	if (!name || !analysis->flb.unset_name || !analysis->cb.flg_class_get) {
 		return;
 	}
-	if (analysis->flg_class_get(analysis->flb.f, name)) {
+	if (analysis->cb.flg_class_get(analysis->flb.f, name)) {
 		analysis->flb.unset_name(analysis->flb.f, name);
 	}
 }
 
 static void rz_analysis_class_rename_flag(RzAnalysis *analysis, const char *old_name, const char *new_name) {
-	if (!old_name || !new_name || !analysis->flb.unset || !analysis->flg_class_get || !analysis->flg_class_set) {
+	if (!old_name || !new_name || !analysis->flb.unset || !analysis->cb.flg_class_get || !analysis->cb.flg_class_set) {
 		return;
 	}
-	RzFlagItem *flag = analysis->flg_class_get(analysis->flb.f, old_name);
+	RzFlagItem *flag = analysis->cb.flg_class_get(analysis->flb.f, old_name);
 	if (!flag) {
 		return;
 	}
 	ut64 addr = flag->offset;
 	analysis->flb.unset(analysis->flb.f, flag);
-	analysis->flg_class_set(analysis->flb.f, new_name, addr, 0);
+	analysis->cb.flg_class_set(analysis->flb.f, new_name, addr, 0);
 }
 
 static RzAnalysisClassErr rz_analysis_class_add_attr_unique_raw(RzAnalysis *analysis, const char *class_name, RzAnalysisClassAttrType attr_type, const char *content, char *attr_id_out, size_t attr_id_out_size) {
@@ -1200,7 +1196,9 @@ RZ_API RzAnalysisClassErr rz_analysis_class_vtable_set(RzAnalysis *analysis, con
 		return err;
 	}
 
-	rz_analysis_class_set_flag(analysis, flagname_vtable(class_name, vtable->id), vtable->addr, vtable->size);
+	char *flagname = flagname_vtable(class_name, vtable->id);
+	rz_analysis_class_set_flag(analysis, flagname, vtable->addr, vtable->size);
+	free(flagname);
 
 	return RZ_ANALYSIS_CLASS_ERR_SUCCESS;
 }
@@ -1273,9 +1271,9 @@ RZ_API RzAnalysisClassErr rz_analysis_class_vtable_delete(RzAnalysis *analysis, 
  * \param analysis
  * \return RzGraph* NULL if failure
  */
-RZ_API RzGraph /*<RzGraphNodeInfo *>*/ *rz_analysis_class_get_inheritance_graph(RzAnalysis *analysis) {
+RZ_API RzGraph /*<RzGraphNodeInfo *, None *>*/ *rz_analysis_class_get_inheritance_graph(RzAnalysis *analysis) {
 	rz_return_val_if_fail(analysis, NULL);
-	RzGraph *class_graph = rz_graph_new();
+	RzGraph *class_graph = rz_graph_new(RZ_GRAPH_IMPL_LIST, NULL, rz_graph_free_node_info, NULL);
 	if (!class_graph) {
 		return NULL;
 	}
@@ -1316,7 +1314,7 @@ RZ_API RzGraph /*<RzGraphNodeInfo *>*/ *rz_analysis_class_get_inheritance_graph(
 				}
 				ht_sp_insert(hashmap, base->class_name, base_node);
 			}
-			rz_graph_add_edge(class_graph, base_node, curr_node);
+			rz_graph_add_edge(class_graph, base_node, curr_node, NULL);
 		}
 		rz_vector_free(bases);
 	}
@@ -1329,6 +1327,79 @@ failure:
 	ht_sp_free(hashmap);
 	rz_graph_free(class_graph);
 	return NULL;
+}
+
+static void mark_graph_node_cb(RzGraphNode *node, RzGraphVisitor *vis) {
+	HtUP *keep = vis->visitor_data;
+	ht_up_update(keep, rz_graph_node_get_id(node), (void *)1);
+}
+
+static RzGraphNode *find_class_node(
+	const RzGraph /*<RzGraphNodeInfo *, None *>*/ *graph, const char *name) {
+	RzIterator iter = { 0 };
+	RzGraphNode *found = NULL;
+	if (rz_graph_get_nodes(graph, &iter)) {
+		RzGraphNode *node;
+		rz_iterator_foreach(&iter, node) {
+			const RzGraphNodeInfo *info = rz_graph_node_get_data(node);
+			if (RZ_STR_EQ(info->def.title, name)) {
+				found = node;
+				break;
+			}
+		}
+		rz_iterator_fini(&iter);
+	}
+	return found;
+}
+
+/**
+ * \brief Creates RzGraph containing \p class_name, its transitive ancestors, and its transitive
+ *        derived subclasses, where each node has RzGraphNodeInfo as generic data
+ *
+ * \param analysis Analysis instance containing class database
+ * \param class_name Target class name to center the inheritance subgraph around
+ * \return RzGraph* Filtered inheritance graph, or NULL if \p class_name does not exist or on error
+ */
+RZ_API RZ_OWN RzGraph /*<RzGraphNodeInfo *, None *>*/ *
+rz_analysis_class_get_inheritance_graph_by_name(
+	RZ_NONNULL RzAnalysis *analysis, RZ_NONNULL const char *class_name) {
+	rz_return_val_if_fail(analysis && class_name, NULL);
+	char *target = rz_str_sanitize_sdb_key(class_name);
+	if (!target) {
+		return NULL;
+	}
+	RzGraph *graph = rz_analysis_class_get_inheritance_graph(analysis);
+	RzGraphNode *target_node = graph ? find_class_node(graph, target) : NULL;
+	free(target);
+	HtUP *keep = target_node ? ht_up_new(NULL, NULL) : NULL;
+	RzPVector *drop = keep ? rz_pvector_new(NULL) : NULL;
+	if (!drop) {
+		ht_up_free(keep);
+		rz_graph_free(graph);
+		return NULL;
+	}
+	RzGraphVisitor vis = {
+		.discover_node = mark_graph_node_cb,
+		.visitor_data = keep,
+	};
+	rz_graph_dfs_from_node(graph, target_node, &vis);
+	rz_graph_dfs_reverse_from_node(graph, target_node, &vis);
+	RzIterator iter = { 0 };
+	if (rz_graph_get_nodes(graph, &iter)) {
+		RzGraphNode *node;
+		rz_iterator_foreach(&iter, node) {
+			if (!ht_up_find(keep, rz_graph_node_get_id(node), NULL)) {
+				rz_pvector_push(drop, node);
+			}
+		}
+		rz_iterator_fini(&iter);
+	}
+	for (size_t i = 0; i < rz_pvector_len(drop); i++) {
+		rz_graph_del_node(graph, rz_pvector_at(drop, i));
+	}
+	rz_pvector_free(drop);
+	ht_up_free(keep);
+	return graph;
 }
 
 RZ_API void rz_analysis_class_recover_all(RzAnalysis *analysis) {

@@ -6,7 +6,10 @@ if get_option('enable_benchmarks')
   bench_utils = static_library('bench_utils',
     'bench_utils.c',
     include_directories: [platform_inc],
-    dependencies: [rz_util_dep],
+    dependencies: [
+      rz_util_dep,
+      rz_il_dep
+    ],
   )
 
   bench_utils_dep = declare_dependency(
@@ -17,6 +20,14 @@ if get_option('enable_benchmarks')
   # List of benchmarks to build
   benchmarks = [
     'bitvector',
+    'diff',
+    'graph',
+    'il',
+    'ht',
+    'util',
+    'vector',
+    'list',
+    'core_analysis'
   ]
 
   # Create benchmark executables
@@ -27,14 +38,16 @@ if get_option('enable_benchmarks')
       dependencies: [
         bench_utils_dep,
         rz_util_dep,
+        rz_diff_dep,
         rz_core_dep,
+        rz_config_dep,
       ],
       install: false,
       implicit_include_directories: false,
     )
     
     # Register with meson test system (run with: meson test --benchmark)
-    benchmark(bench, exe, suite: 'bench', timeout: 120)
+    benchmark(bench, exe, suite: 'bench', timeout: 1024)
   endforeach
 
   message('Benchmarks enabled - build with "meson compile" and run with "meson test --benchmark"')

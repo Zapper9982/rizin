@@ -147,6 +147,7 @@ NAME=wao nop (arm)
 FILE=malloc://1024
 ARGS=-a arm -b 32
 CMDS=<<EOF
+e cfg.bigendian=false
 wx 24c09fe500b0a0e304109de40d20a0e1
 pi 4
 wao nop
@@ -168,6 +169,7 @@ NAME=wao trap (arm)
 FILE=malloc://1024
 ARGS=-a arm -b 32
 CMDS=<<EOF
+e cfg.bigendian=false
 wx 24c09fe500b0a0e304109de40d20a0e1
 pi 4
 wao trap
@@ -250,8 +252,9 @@ RUN
 NAME=endian tests: wv
 FILE==
 CMDS=<<EOF
-e cfg.bigendian=false
+e asm.arch=arm
 e asm.bits=32
+e cfg.bigendian=false
 wv4 3
 p8 4
 e cfg.bigendian=true
@@ -267,7 +270,7 @@ RUN
 NAME=wv endian
 FILE=malloc://1024
 CMDS=<<EOF
-e cfg.bigendian=false
+e asm.arch=x86
 wv4 0x1234
 p8 2
 wv4 0x12345678
@@ -282,7 +285,7 @@ RUN
 NAME=wx 0x
 FILE=malloc://1024
 CMDS=<<EOF
-e cfg.bigendian=false
+e asm.arch=x86
 wx 0x1234
 p8 2
 wx 0x12345678
@@ -354,6 +357,26 @@ MZ
 9090
 MZ
 EOF
+RUN
+
+NAME=wcp
+FILE=malloc://512
+CMDS=<<EOF
+e io.pcache=true
+wcp
+wcpj
+wx 9090
+wx 01 @ 0x10
+wcp
+wcpj
+EOF
+EXPECT=<<EOF
+[]
+0x00000000: 0000 -> 9090
+0x00000010: 00 -> 01
+[{"addr":0,"size":2,"before":"0000","after":"9090"},{"addr":16,"size":1,"before":"00","after":"01"}]
+EOF
+EXPECT_ERR=
 RUN
 
 NAME=w octal esc
@@ -558,28 +581,26 @@ EXPECT=<<EOF
 | 0x00000000      e802000000     call  0x7
 | 0x00000005      7502           jnz   0x9
 | ----------- true: 0x00000009  false: 0x00000007
-| ; CALL XREF from fcn.00000000 @ 
+| ; CALL XREF from fcn.00000000 @
 | 0x00000007      0000           add   byte [rax], al
 | ----------- true: 0x00000009
 \ 0x00000009      c3             ret
 
-/ fcn.00000000(int64_t arg_2h);
-| ; arg int64_t arg_2h @ stack + 0x2
+/ fcn.00000000(int8_t arg_2h @ stack + 0x2);
 | 0x00000000      7507           jnz   0x9
 | ----------- true: 0x00000009  false: 0x00000002
 | 0x00000002      0000           add   byte [rax], al
 | 0x00000004      007502         add   byte [arg_2h], dh
-| ; CALL XREF from fcn.00000000 @ 
+| ; CALL XREF from fcn.00000000 @
 | 0x00000007      0000           add   byte [rax], al
 | ----------- true: 0x00000009
 \ 0x00000009      c3             ret
 
-/ fcn.00000000(int64_t arg_2h);
-| ; arg int64_t arg_2h @ stack + 0x2
+/ fcn.00000000(int8_t arg_2h @ stack + 0x2);
 | 0x00000000      e802000000     call  0x7
 | 0x00000005      7502           jnz   0x9
 | ----------- true: 0x00000009  false: 0x00000007
-| ; CALL XREF from fcn.00000000 @ 
+| ; CALL XREF from fcn.00000000 @
 | 0x00000007      0000           add   byte [rax], al
 | ----------- true: 0x00000009
 \ 0x00000009      c3             ret
@@ -644,10 +665,10 @@ EXPECT=<<EOF
 / fcn.00000000();
 | 0x00000000      eb02           jmp   0x4
 | ----------- true: 0x00000004
-| ; CODE XREF from fcn.00000000 @ 
+| ; CODE XREF from fcn.00000000 @
 | 0x00000004      eb04           jmp   0xa
 | ----------- true: 0x0000000a
-| ; CODE XREF from fcn.00000000 @ 
+| ; CODE XREF from fcn.00000000 @
 | ; CODE XREF from fcn.00000000 @ +0x2
 | 0x00000006      0000           add   byte [rax], al
 | ; CODE XREF from fcn.00000000 @ 0x4

@@ -2,9 +2,8 @@
 // SPDX-FileCopyrightText: 2019-2020 pancake <pancake@nopcode.org>
 // SPDX-License-Identifier: LGPL-3.0-only
 
-#include <rz_analysis.h>
+#include "analysis_private.h"
 #include <rz_hash.h>
-#include <rz_util/ht_uu.h>
 
 #define unwrap(rbnode) ((rbnode) ? container_of(rbnode, RzAnalysisBlock, _rb) : NULL)
 
@@ -529,14 +528,14 @@ RZ_API bool rz_analysis_block_recurse_depth_first(RzAnalysisBlock *block, RzAnal
 				cur_ctx->switch_it = rz_list_next(cur_ctx->switch_it);
 			}
 			if (cur_ctx->switch_it) {
-				RzAnalysisCaseOp *cop = rz_list_iter_get_data(cur_ctx->switch_it);
+				RzAnalysisCaseOp *cop = rz_list_val(cur_ctx->switch_it);
 				while (ht_up_find_kv(visited, cop->jump, NULL)) {
 					cur_ctx->switch_it = rz_list_next(cur_ctx->switch_it);
 					if (!cur_ctx->switch_it) {
 						cop = NULL;
 						break;
 					}
-					cop = rz_list_iter_get_data(cur_ctx->switch_it);
+					cop = rz_list_val(cur_ctx->switch_it);
 				}
 				cur_bb = cop ? rz_analysis_get_block_at(analysis, cop->jump) : NULL;
 			} else {
@@ -772,7 +771,12 @@ static bool noreturn_get_blocks_cb(void *user, const ut64 k, const void *v) {
 
 RZ_API RzAnalysisBlock *rz_analysis_block_chop_noreturn(RzAnalysisBlock *block, ut64 addr) {
 	rz_return_val_if_fail(block, NULL);
-	if (!rz_analysis_block_contains(block, addr) || addr == block->addr) {
+	// `addr` is the address right after the noreturn call (where execution would
+	// fall through if the callee returned). It must lie inside the block, or be
+	// exactly the end of the block when the noreturn call is the block's last
+	// instruction. In the latter case nothing needs to be resized, but the
+	// block's outgoing edges (the bogus fall-through) still have to be removed.
+	if (addr <= block->addr || addr > block->addr + block->size) {
 		return block;
 	}
 	rz_analysis_block_ref(block);
@@ -786,7 +790,14 @@ RZ_API RzAnalysisBlock *rz_analysis_block_chop_noreturn(RzAnalysisBlock *block, 
 	rz_analysis_block_recurse(block, noreturn_successors_cb, succs);
 
 	// Chop the block. Resize and remove all destination addrs
-	rz_analysis_block_set_size(block, addr - block->addr);
+	if (addr - block->addr < block->size) {
+		block->ninstr = rz_analysis_block_get_op_index_in(block, addr - 1) + 1;
+		size_t ndeltas = rz_vector_len(&block->sp_delta);
+		if (ndeltas > (size_t)block->ninstr) {
+			rz_vector_remove_range(&block->sp_delta, block->ninstr, ndeltas - block->ninstr, NULL);
+		}
+		rz_analysis_block_set_size(block, addr - block->addr);
+	}
 	rz_analysis_block_update_hash(block);
 	block->jump = UT64_MAX;
 	block->fail = UT64_MAX;
@@ -1052,6 +1063,7 @@ RZ_API bool rz_analysis_block_set_op_offset(RzAnalysisBlock *block, size_t i, ut
 			if (!tmp_op_pos) {
 				return false;
 			}
+			memset(tmp_op_pos + block->op_pos_size, 0, (new_pos_size - block->op_pos_size) * sizeof(ut16));
 			block->op_pos_size = new_pos_size;
 			block->op_pos = tmp_op_pos;
 		}
@@ -1227,15 +1239,19 @@ RZ_API void rz_analysis_block_analyze_ops(RzAnalysisBlock *block) {
 	size_t i = 0;
 
 	RzAnalysisOp op = { 0 };
+	RzAnalysisSpTrack sp_track = { 0 };
+	const RzAnalysisOpMask op_mask = analysis_is_x86_32_or_64(a)
+		? RZ_ANALYSIS_OP_MASK_VAL
+		: RZ_ANALYSIS_OP_MASK_BASIC;
 	while (addr < block->addr + block->size) {
 		rz_analysis_op_init(&op);
 		if (rz_analysis_op(block->analysis, &op, addr,
-			    buf + (addr - block->addr), block->addr + block->size - addr, 0) <= 0) {
+			    buf + (addr - block->addr), block->addr + block->size - addr, op_mask) <= 0) {
 			rz_analysis_op_fini(&op);
 			break;
 		}
 		block->ninstr = i + 1;
-		sp = rz_analysis_op_apply_sp_effect(&op, sp);
+		sp = rz_analysis_op_apply_sp_effect_tracked(a, &op, sp, &sp_track);
 		rz_analysis_block_set_op_sp_delta(block, i, sp - init_sp);
 		if (i > 0) {
 			ut64 off = addr - block->addr;

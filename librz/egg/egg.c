@@ -42,6 +42,18 @@ RZ_API const char *rz_egg_os_as_string(int os) {
 	}
 }
 
+static void egg_emit_init(RzEgg *egg) {
+	if (egg->remit && egg->remit->init) {
+		egg->remit->init(egg, &egg->emit_context);
+	}
+}
+
+static void egg_emit_fini(RzEgg *egg) {
+	if (egg->remit && egg->remit->fini) {
+		egg->remit->fini(egg, egg->emit_context);
+	}
+}
+
 RZ_API RzEgg *rz_egg_new(void) {
 	int i;
 	RzEgg *egg = RZ_NEW0(RzEgg);
@@ -61,9 +73,7 @@ RZ_API RzEgg *rz_egg_new(void) {
 		goto beach;
 	}
 	egg->remit = &emit_x86;
-	if (egg->remit->init) {
-		egg->remit->init(egg);
-	}
+	egg_emit_init(egg);
 	egg->syscall = rz_syscall_new();
 	if (!egg->syscall) {
 		goto beach;
@@ -116,9 +126,7 @@ RZ_API void rz_egg_free(RzEgg *egg) {
 		return;
 	}
 
-	if (egg->remit && egg->remit->fini) {
-		egg->remit->fini(egg->remit);
-	}
+	egg_emit_fini(egg);
 
 	rz_path_free(egg->sys_path);
 	rz_buf_free(egg->src);
@@ -134,6 +142,8 @@ RZ_API void rz_egg_free(RzEgg *egg) {
 }
 
 RZ_API void rz_egg_reset(RzEgg *egg) {
+	rz_egg_lang_free(egg);
+	egg->context = 0;
 	rz_egg_lang_include_init(egg);
 	rz_buf_free(egg->src);
 	rz_buf_free(egg->buf);
@@ -146,9 +156,7 @@ RZ_API void rz_egg_reset(RzEgg *egg) {
 
 RZ_API bool rz_egg_setup(RzEgg *egg, const char *arch, int bits, int endian, const char *os) {
 	const char *asmcpu = NULL; // TODO
-	if (egg->remit && egg->remit->fini) {
-		egg->remit->fini(egg->remit);
-	}
+	egg_emit_fini(egg);
 	egg->remit = NULL;
 
 	egg->os = os ? rz_str_djb2_hash(os) : RZ_EGG_OS_DEFAULT;
@@ -197,9 +205,8 @@ RZ_API bool rz_egg_setup(RzEgg *egg, const char *arch, int bits, int endian, con
 	} else {
 		return false;
 	}
-	if (egg->remit && egg->remit->init) {
-		egg->remit->init(egg);
-	}
+
+	egg_emit_init(egg);
 	return true;
 }
 
@@ -350,12 +357,14 @@ static int rz_egg_append_bytes(RzEgg *egg, const ut8 *b, int len) {
 
 RZ_API void rz_egg_printf(RzEgg *egg, const char *fmt, ...) {
 	va_list ap;
-	int len;
-	char buf[1024];
+	RzStrBuf sb;
+	rz_strbuf_init(&sb);
 	va_start(ap, fmt);
-	len = vsnprintf(buf, sizeof(buf), fmt, ap);
-	rz_buf_append_bytes(egg->buf, (const ut8 *)buf, len);
+	if (rz_strbuf_vappendf(&sb, fmt, ap)) {
+		rz_buf_append_bytes(egg->buf, (const ut8 *)rz_strbuf_get(&sb), rz_strbuf_length(&sb));
+	}
 	va_end(ap);
+	rz_strbuf_fini(&sb);
 }
 
 RZ_API bool rz_egg_assemble_asm(RzEgg *egg, char **asm_list) {
@@ -546,49 +555,56 @@ RZ_API char *rz_egg_option_get(RzEgg *egg, const char *key) {
 
 RZ_API int rz_egg_shellcode(RZ_NONNULL RZ_BORROW RzEgg *egg, const char *name) {
 	rz_return_val_if_fail(egg && name, false);
-	RzIterator *iter = ht_sp_as_iter(egg->plugins);
+	RzIterator iter = (RzIterator){ 0 };
+	if (!ht_sp_as_iter(egg->plugins, &iter)) {
+		return false;
+	}
 	RzEggPlugin **val;
 	RzBuffer *b;
-	rz_iterator_foreach(iter, val) {
+	rz_iterator_foreach(&iter, val) {
 		RzEggPlugin *p = *val;
 		if (p->type == RZ_EGG_PLUGIN_SHELLCODE && !strcmp(name, p->name)) {
 			b = p->build(egg);
 			if (!b) {
 				RZ_LOG_ERROR("egg: %s Shellcode has failed\n", p->name);
-				rz_iterator_free(iter);
+				rz_iterator_fini(&iter);
 				return false;
 			}
 			ut64 tmpsz;
 			const ut8 *tmp = rz_buf_data(b, &tmpsz);
 			rz_egg_raw(egg, tmp, tmpsz);
-			rz_iterator_free(iter);
+			rz_buf_free(b);
+			rz_iterator_fini(&iter);
 			return true;
 		}
 	}
-	rz_iterator_free(iter);
+	rz_iterator_fini(&iter);
 	return false;
 }
 
 RZ_API int rz_egg_encode(RZ_NONNULL RZ_BORROW RzEgg *egg, const char *name) {
 	rz_return_val_if_fail(egg && name, false);
-	RzIterator *iter = ht_sp_as_iter(egg->plugins);
+	RzIterator iter = (RzIterator){ 0 };
+	if (!ht_sp_as_iter(egg->plugins, &iter)) {
+		return false;
+	}
 	RzEggPlugin **val;
 	RzBuffer *b;
-	rz_iterator_foreach(iter, val) {
+	rz_iterator_foreach(&iter, val) {
 		RzEggPlugin *p = *val;
 		if (p->type == RZ_EGG_PLUGIN_ENCODER && !strcmp(name, p->name)) {
 			b = p->build(egg);
 			if (!b) {
-				rz_iterator_free(iter);
+				rz_iterator_fini(&iter);
 				return false;
 			}
 			rz_buf_free(egg->bin);
 			egg->bin = b;
-			rz_iterator_free(iter);
+			rz_iterator_fini(&iter);
 			return true;
 		}
 	}
-	rz_iterator_free(iter);
+	rz_iterator_fini(&iter);
 	return false;
 }
 

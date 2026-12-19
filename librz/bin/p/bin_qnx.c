@@ -240,7 +240,8 @@ static RzBinInfo *qnx_info(RzBinFile *bf) {
 	ret->os = rz_str_dup("any");
 	ret->subsystem = rz_str_dup("any");
 	ret->lang = "C/C++";
-	ret->signature = true;
+	ret->bits = 32;
+	ret->is_signed = true;
 	return ret;
 }
 

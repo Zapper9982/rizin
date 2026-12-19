@@ -3,16 +3,14 @@
 // SPDX-FileCopyrightText: 2009-2019 h4ng3r
 // SPDX-License-Identifier: LGPL-3.0-only
 
-#include <stdio.h>
-#include <string.h>
-
 #include <rz_types.h>
 #include <rz_lib.h>
 #include <rz_asm.h>
+#include "asm_private.h"
 
 #include <dalvik/opcode.h>
 
-static int dalvik_disassemble(RzAsm *a, RzAsmOp *op, const ut8 *buf, int len) {
+static int dalvik_disassemble(const RzAsm *a, RzAsmOp *op, const ut8 *buf, int len) {
 	rz_return_val_if_fail(a && op && buf && len > 0, -1);
 
 	int vA, vB, vC, vD, vE, vF, vG, vH, payload = 0, i = (int)buf[0];
@@ -20,7 +18,6 @@ static int dalvik_disassemble(RzAsm *a, RzAsmOp *op, const ut8 *buf, int len) {
 	char str[1024], *strasm = NULL;
 	ut64 offset = 0;
 	char *flag_str = NULL;
-	a->dataalign = 2;
 
 	if (buf[0] == 0x00) { /* nop */
 		if (len < 2) {
@@ -31,39 +28,48 @@ static int dalvik_disassemble(RzAsm *a, RzAsmOp *op, const ut8 *buf, int len) {
 			// ushort size
 			// int first_key
 			// int[size] = relative offsets
-			{
-				ut16 array_size = buf[2] | (buf[3] << 8);
-				int first_key = buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24);
+			if (len >= 8) {
+				ut16 array_size = rz_read_at_le16(buf, 2);
+				int first_key = (st32)rz_read_at_le32(buf, 4);
 				rz_asm_op_setf_asm(op, "packed-switch-payload %d, %d", array_size, first_key);
 				size = 8;
 				payload = 2 * (array_size * 2);
 				len = 0;
+			} else {
+				rz_asm_op_set_asm(op, "invalid");
+				return -1;
 			}
 			break;
 		case 0x02: /* sparse-switch-payload */
 			// ushort size
 			// int[size] keys
 			// int[size] relative offsets
-			{
-				ut16 array_size = buf[2] | (buf[3] << 8);
+			if (len >= 4) {
+				ut16 array_size = rz_read_at_le16(buf, 2);
 				rz_asm_op_setf_asm(op, "sparse-switch-payload %d", array_size);
 				size = 4;
 				payload = 2 * (array_size * 4);
 				len = 0;
+			} else {
+				rz_asm_op_set_asm(op, "invalid");
+				return -1;
 			}
 			break;
 		case 0x03: /* fill-array-data-payload */
 			// element_width = 2 bytes ushort little endian
 			// size = 4 bytes uint
 			// ([size*element_width+1)/2)+4
-			if (len > 7) {
-				ut16 elem_width = buf[2] | (buf[3] << 8);
-				ut32 array_size = buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24);
+			if (len >= 8) {
+				ut16 elem_width = rz_read_at_le16(buf, 2);
+				ut32 array_size = rz_read_at_le32(buf, 4);
 				rz_asm_op_setf_asm(op, "fill-array-data-payload %d, %d", elem_width, array_size);
 				payload = array_size * elem_width;
+				size = 8;
+				len = 0;
+			} else {
+				rz_asm_op_set_asm(op, "invalid");
+				return -1;
 			}
-			size = 8;
-			len = 0;
 			break;
 		default:
 			rz_asm_op_set_asm(op, "invalid");
@@ -178,7 +184,7 @@ static int dalvik_disassemble(RzAsm *a, RzAsmOp *op, const ut8 *buf, int len) {
 			break;
 		case fmtopvAApBBBB: // if-*z
 			vA = (int)buf[1];
-			vB = (int)(buf[3] << 8 | buf[2]);
+			vB = (st16)rz_read_at_le16(buf, 2);
 			// snprintf (str, sizeof (str), " v%i, %i", vA, vB);
 			rz_strf(str, " v%i, 0x%08" PFMT64x, vA, a->pc + (vB * 2));
 			strasm = rz_str_append(strasm, str);
@@ -192,17 +198,19 @@ static int dalvik_disassemble(RzAsm *a, RzAsmOp *op, const ut8 *buf, int len) {
 		case fmtopvAvBpCCCC: // if-*
 			vA = buf[1] & 0x0f;
 			vB = (buf[1] & 0xf0) >> 4;
-			vC = (int)(buf[3] << 8 | buf[2]);
+			vC = (st16)rz_read_at_le16(buf, 2);
 			// snprintf (str, sizeof (str), " v%i, v%i, %i", vA, vB, vC);
 			rz_strf(str, " v%i, v%i, 0x%08" PFMT64x, vA, vB, a->pc + (vC * 2));
 			strasm = rz_str_append(strasm, str);
 			break;
-		case fmtopvAApBBBBBBBB:
+		case fmtopvAApBBBBBBBB: {
 			vA = (int)buf[1];
-			vB = (short)(buf[2] | (buf[3] << 8) | (buf[4] << 16) | (buf[5] << 24));
-			rz_strf(str, " v%i, 0x%08" PFMT64x, vA, a->pc + (vB * 2) + 8);
+			// Payload offsets are signed code units relative to this instruction.
+			st64 payload_offset = (st32)rz_read_at_le32(buf, 2);
+			rz_strf(str, " v%i, 0x%08" PFMT64x, vA, a->pc + payload_offset * 2);
 			strasm = rz_str_append(strasm, str);
 			break;
+		}
 		case fmtoptinlineI:
 			vA = (int)(buf[1] & 0x0f);
 			vB = (buf[3] << 8) | buf[2];
@@ -333,17 +341,18 @@ static int dalvik_disassemble(RzAsm *a, RzAsmOp *op, const ut8 *buf, int len) {
 			}
 			strasm = rz_str_append(strasm, str);
 			break;
-		case fmtopvAAtBBBBBBBB:
+		case fmtopvAAtBBBBBBBB: {
 			vA = (int)buf[1];
-			vB = (int)(buf[5] | (buf[4] << 8) | (buf[3] << 16) | (buf[2] << 24));
+			ut32 vB = (buf[5] | (buf[4] << 8) | (buf[3] << 16) | (buf[2] << 24));
 			offset = RZ_ASM_GET_OFFSET(a, 's', vB);
 			if (offset == UT64_MAX) {
-				rz_strf(str, " v%i, string+%i", vA, vB);
+				rz_strf(str, " v%i, string+%u", vA, vB);
 			} else {
 				rz_strf(str, " v%i, 0x%" PFMT64x, vA, offset);
 			}
 			strasm = rz_str_append(strasm, str);
 			break;
+		}
 		case fmtopvCCCCmBBBB:
 			vA = (int)buf[1];
 			vB = (buf[3] << 8) | buf[2];
@@ -525,22 +534,19 @@ static int dalvik_disassemble(RzAsm *a, RzAsmOp *op, const ut8 *buf, int len) {
 }
 
 // TODO
-static int dalvik_assemble(RzAsm *a, RzAsmOp *op, const char *buf) {
-	int i;
-	char *p = strchr(buf, ' ');
-	if (p) {
-		*p = 0;
-	}
-	// TODO: use a hashtable here
-	for (i = 0; i < 256; i++) {
-		if (!strcmp(dalvik_opcodes[i].name, buf)) {
-			ut8 buf[4];
-			rz_write_ble32(buf, i, a->big_endian);
-			rz_strbuf_setbin(&op->buf, buf, sizeof(buf));
-			op->size = dalvik_opcodes[i].len;
-			return op->size;
+static int dalvik_assemble(const RzAsm *a, RzAsmOp *op, const char *buf) {
+	ut8 temp[4];
+	for (ut32 i = 0; i < 256; i++) {
+		if (strcmp(dalvik_opcodes[i].name, buf)) {
+			continue;
 		}
+
+		rz_write_ble32(temp, i, a->big_endian);
+		rz_strbuf_setbin(&op->buf, temp, sizeof(temp));
+		op->size = dalvik_opcodes[i].len;
+		return op->size;
 	}
+
 	return 0;
 }
 

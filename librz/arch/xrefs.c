@@ -4,7 +4,7 @@
 // SPDX-FileCopyrightText: 2009-2019 ret2libc <sirmy15@gmail.com>
 // SPDX-License-Identifier: LGPL-3.0-only
 
-#include <rz_analysis.h>
+#include "analysis_private.h"
 #include <rz_cons.h>
 
 /*
@@ -104,12 +104,11 @@ static bool set_xref(HtUP *m, RzAnalysisXRef *xref, bool from2to) {
 	return ht_up_update(ht, key2, xref);
 }
 
-// Set a cross reference from FROM to TO.
-RZ_API bool rz_analysis_xrefs_set(RzAnalysis *analysis, ut64 from, ut64 to, RzAnalysisXRefType type) {
+static bool analysis_xrefs_set(RzAnalysis *analysis, ut64 from, ut64 to, RzAnalysisXRefType type, bool check_io) {
 	if (!analysis || from == to) {
 		return false;
 	}
-	if (analysis->iob.is_valid_offset) {
+	if (check_io && analysis->iob.is_valid_offset) {
 		if (!analysis->iob.is_valid_offset(analysis->iob.io, from, 0)) {
 			return false;
 		}
@@ -134,6 +133,20 @@ RZ_API bool rz_analysis_xrefs_set(RzAnalysis *analysis, ut64 from, ut64 to, RzAn
 		return false;
 	}
 	return true;
+}
+
+/**
+ * \brief Set a cross reference from \p from to \p to without checking IO bounds.
+ *
+ * Used by project deserialization when a project is loaded before IO maps are opened.
+ */
+RZ_IPI bool rz_analysis_xrefs_set_raw(RzAnalysis *analysis, ut64 from, ut64 to, RzAnalysisXRefType type) {
+	return analysis_xrefs_set(analysis, from, to, type, false);
+}
+
+// Set a cross reference from FROM to TO.
+RZ_API bool rz_analysis_xrefs_set(RzAnalysis *analysis, ut64 from, ut64 to, RzAnalysisXRefType type) {
+	return analysis_xrefs_set(analysis, from, to, type, true);
 }
 
 RZ_API bool rz_analysis_xrefs_deln(RzAnalysis *analysis, ut64 from, ut64 to, RzAnalysisXRefType type) {
@@ -214,6 +227,8 @@ RZ_API const char *rz_analysis_xrefs_type_tostring(RzAnalysisXRefType type) {
 		return "DATA";
 	case RZ_ANALYSIS_XREF_TYPE_STRING:
 		return "STRING";
+	case RZ_ANALYSIS_XREF_TYPE_MEM_WRITE:
+		return "MEM_WRITE";
 	case RZ_ANALYSIS_XREF_TYPE_NULL:
 	default:
 		return "UNKNOWN";
@@ -256,7 +271,7 @@ RZ_API bool rz_analysis_xrefs_init(RzAnalysis *analysis) {
 }
 
 static bool count_cb(void *user, const ut64 k, const void *v) {
-	(*(ut64 *)user) += ((HtUP *)v)->count;
+	(*(ut64 *)user) += ht_up_size((HtUP *)v);
 	return true;
 }
 
@@ -306,6 +321,8 @@ RZ_API const char *rz_analysis_ref_type_tostring(RzAnalysisXRefType t) {
 		return "data";
 	case RZ_ANALYSIS_XREF_TYPE_STRING:
 		return "string";
+	case RZ_ANALYSIS_XREF_TYPE_MEM_WRITE:
+		return "write";
 	}
 	return "unknown";
 }

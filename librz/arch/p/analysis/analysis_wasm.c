@@ -21,11 +21,11 @@ static ut64 get_cf_offset(RzAnalysis *analysis, const ut8 *data, int len) {
 	if (!read_u32_leb128(&data[1], &data[len - 1], &fcn_id)) {
 		return UT64_MAX;
 	}
-	rz_cons_push();
+	analysis->coreb.consPush(analysis->coreb.core);
 	// 0xfff.. are bad addresses for wasm
 	// cgvwzq: 0xfff... can be external imported JS funcs
 	char *s = analysis->coreb.cmdstrf(analysis->coreb.core, "is~FUNC[2:%u]", fcn_id);
-	rz_cons_pop();
+	analysis->coreb.consPop(analysis->coreb.core);
 	if (s) {
 		ut64 n = rz_num_get(NULL, s);
 		free(s);
@@ -94,7 +94,7 @@ static int wasm_op(RzAnalysis *analysis, RzAnalysisOp *op, ut64 addr, const ut8 
 	if (!wop.txt || !strncmp(wop.txt, "invalid", 7)) {
 		op->type = RZ_ANALYSIS_OP_TYPE_ILL;
 		free(wop.txt);
-		return -1;
+		return wop.needed && (mask & RZ_ANALYSIS_OP_MASK_INPUT_SIZE) ? -wop.needed : -1;
 	}
 
 	if (ctx->addr_old == addr && (wop.type != WASM_TYPE_OP_CORE || wop.op.core != WASM_OP_END)) {
@@ -428,9 +428,9 @@ analysis_end:
 
 static int archinfo(RzAnalysis *a, RzAnalysisInfoType query) {
 	switch (query) {
-	case RZ_ANALYSIS_ARCHINFO_MIN_OP_SIZE:
-		/* fall-thru */
 	case RZ_ANALYSIS_ARCHINFO_MAX_OP_SIZE:
+		return -1; // A branch table has a variable number of labels.
+	case RZ_ANALYSIS_ARCHINFO_MIN_OP_SIZE:
 		/* fall-thru */
 	case RZ_ANALYSIS_ARCHINFO_TEXT_ALIGN:
 		/* fall-thru */

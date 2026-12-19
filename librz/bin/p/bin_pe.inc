@@ -277,6 +277,42 @@ static bool is_go_pclntab(ut8 *magic) {
 #undef IS_GOPCLNTAB_1_20_BE
 }
 
+/**
+ * \brief Validate a Go 1.18+ pcHeader whose 4-byte magic was randomized.
+ *
+ * Obfuscators such as garble (https://github.com/burrowers/garble, >= v0.9.0)
+ * randomize the pclntab magic while preserving the pcHeader layout and
+ * subtable offsets. Match the header structurally against .text vaddr.
+ */
+static bool is_obfuscated_go_pclntab_1_18(const ut8 *buf, ut32 avail, ut8 ptrsize, ut64 text_vaddr) {
+	ut32 hdr_size = 8 + 8 * (ut32)ptrsize;
+	if (avail < hdr_size || buf[4] != 0 || buf[5] != 0 ||
+		(buf[6] != 1 && buf[6] != 2 && buf[6] != 4) || buf[7] != ptrsize) {
+		return false;
+	}
+	ut64 words[8];
+	for (int k = 0; k < 8; k++) {
+		const ut8 *p = buf + 8 + k * ptrsize;
+		words[k] = ptrsize == 8 ? rz_read_le64(p) : rz_read_le32(p);
+	}
+	ut64 nfunc = words[0];
+	ut64 text_start = words[2];
+	ut64 funcname_off = words[3];
+	ut64 cu_off = words[4];
+	ut64 filetab_off = words[5];
+	ut64 pctab_off = words[6];
+	ut64 pcln_off = words[7];
+	if (nfunc == 0 || nfunc > 0x100000 || text_start != text_vaddr) {
+		return false;
+	}
+	if (funcname_off < hdr_size || funcname_off > cu_off || cu_off > filetab_off ||
+		filetab_off > pctab_off || pctab_off > pcln_off || pcln_off >= avail) {
+		return false;
+	}
+	ut64 ftab_size = ((nfunc * 2) + 1) * 4;
+	return ftab_size <= (ut64)avail - pcln_off;
+}
+
 static ut64 find_go_pclntab(RzBinFile *bf, ut32 *size, ut64 *vaddr) {
 	ut8 magic[16];
 	struct PE_(rz_bin_pe_obj_t) *bin = (struct PE_(rz_bin_pe_obj_t) *)bf->o->bin_obj;
@@ -285,7 +321,11 @@ static ut64 find_go_pclntab(RzBinFile *bf, ut32 *size, ut64 *vaddr) {
 		return 0;
 	}
 	ut64 ba = pe_baddr(bf);
+	ut64 text_vaddr = 0;
 	for (int i = 0; !sections[i].last; i++) {
+		if (!text_vaddr && RZ_STR_EQ((char *)sections[i].name, ".text")) {
+			text_vaddr = ba + sections[i].vaddr;
+		}
 		if (!strstr((char *)sections[i].name, "data")) {
 			continue;
 		}
@@ -311,6 +351,54 @@ static ut64 find_go_pclntab(RzBinFile *bf, ut32 *size, ut64 *vaddr) {
 			}
 		}
 	}
+
+	if (!text_vaddr) {
+		return 0;
+	}
+	ut8 expected_ptrsize = PE_(rz_bin_pe_get_bits)(bin) == 64 ? 8 : 4;
+	ut32 hdr_size = 8 + 8 * (ut32)expected_ptrsize;
+	const ut32 chunk_cap = 0x10000;
+	ut8 *chunk = malloc(chunk_cap + hdr_size);
+	if (!chunk) {
+		return 0;
+	}
+	for (int i = 0; !sections[i].last; i++) {
+		if (!strstr((char *)sections[i].name, "data") || sections[i].size < hdr_size) {
+			continue;
+		}
+		ut64 offset = sections[i].paddr;
+		ut32 section_size = sections[i].size;
+		for (ut64 base = 0; base < section_size; base += chunk_cap) {
+			ut32 rem = section_size - (ut32)base;
+			ut32 read_len = RZ_MIN(rem, chunk_cap + hdr_size);
+			st64 got = rz_buf_read_at(bf->buf, offset + base, chunk, read_len);
+			if (got < (st64)hdr_size) {
+				break;
+			}
+			ut32 avail = (ut32)got;
+			ut32 limit = RZ_MIN(chunk_cap, avail - hdr_size + 1);
+			for (ut32 rel = 0; rel < limit; rel += 8) {
+				if (rel + hdr_size > avail) {
+					break;
+				}
+				ut64 pos = base + rel;
+				if (is_obfuscated_go_pclntab_1_18(chunk + rel, section_size - (ut32)pos, expected_ptrsize, text_vaddr)) {
+					if (size) {
+						*size = section_size - (ut32)pos;
+					}
+					if (vaddr) {
+						*vaddr = ba + sections[i].vaddr + pos;
+					}
+					free(chunk);
+					return offset + pos;
+				}
+			}
+			if (avail < read_len) {
+				break;
+			}
+		}
+	}
+	free(chunk);
 	return 0;
 }
 
@@ -399,8 +487,7 @@ static RzPVector /*<RzBinSymbol *>*/ *pe_symbols(RzBinFile *bf) {
 		rz_list_foreach (clr_symbols, iter, sym) {
 			rz_pvector_push(ret, sym);
 		}
-		clr_symbols->length = 0;
-		clr_symbols->head = clr_symbols->tail = NULL;
+		clr_symbols->free = NULL;
 		rz_list_free(clr_symbols);
 	}
 
@@ -427,7 +514,6 @@ static RzPVector /*<RzBinImport *>*/ *pe_imports(RzBinFile *bf) {
 		return NULL;
 	}
 	RzBinPEObj *bin = (RzBinPEObj *)bf->o->bin_obj;
-	bin->has_canary = false;
 	RzPVector *ret = rz_pvector_new((RzListFree)rz_bin_import_free);
 	if (!ret) {
 		return NULL;
@@ -436,7 +522,6 @@ static RzPVector /*<RzBinImport *>*/ *pe_imports(RzBinFile *bf) {
 	if (!(imports = PE_(rz_bin_pe_get_imports)(bin))) {
 		return ret;
 	}
-	bool has_canary = false;
 	for (i = 0; !imports[i].last; i++) {
 		if (!(ptr = RZ_NEW0(RzBinImport))) {
 			break;
@@ -451,15 +536,7 @@ static RzPVector /*<RzBinImport *>*/ *pe_imports(RzBinFile *bf) {
 		// index for the import. There is no point in exposing it.
 		// ptr->hint = imports[i].hint;
 		rz_pvector_push(ret, ptr);
-
-		// __security_init_cookie is a function imported from msvcrt.dll (libc) that when called
-		// initiliazes the stack canary. So if the function is imported, we can
-		// conclude the binary uses stack canary.
-		if (!has_canary && !strcmp(ptr->name, "__security_init_cookie")) {
-			has_canary = true;
-		}
 	}
-	bin->has_canary = has_canary;
 	free(imports);
 	return ret;
 }
@@ -500,6 +577,7 @@ static const char *get_reloc_type_name(const ut8 reloc_type, const ut32 machine_
 
 	case PE_IMAGE_REL_BASED_THUMB_MOV32_RISCV_LOW12I:
 		switch (machine_type) {
+		case PE_IMAGE_FILE_MACHINE_ARMNT:
 		case PE_IMAGE_FILE_MACHINE_THUMB:
 			return "IMAGE_REL_BASED_THUMB_MOV32";
 		case PE_IMAGE_FILE_MACHINE_RISCV32:
@@ -579,12 +657,16 @@ static RzPVector /*<RzBinReloc *>*/ *pe_relocs(RzBinFile *bf) {
 
 		// Allocating symbol just so we can have a name for the reloc
 		general_reloc->symbol = RZ_NEW0(RzBinSymbol);
+		if (!general_reloc->symbol) {
+			rz_bin_reloc_free(general_reloc);
+			return ret;
+		}
 		general_reloc->symbol->name = rz_str_newf("pe_%08" PFMT64x, general_reloc->vaddr);
-
-		rz_pvector_push(ret, general_reloc);
+		if (!general_reloc->symbol->name || !rz_pvector_push(ret, general_reloc)) {
+			rz_bin_reloc_free(general_reloc);
+			return ret;
+		}
 	}
-
-	rz_vector_free(bin->relocs);
 
 	return ret;
 }
@@ -624,6 +706,7 @@ static RzPVector /*<RzBinResource *>*/ *pe_resources(RzBinFile *bf) {
 			goto err;
 		}
 		br->vaddr = PE_(rz_bin_pe_get_image_base)(obj) + rs->data->OffsetToData;
+		br->paddr = PE_(bin_pe_rva_to_paddr)(obj, rs->data->OffsetToData);
 		br->size = rs->data->Size;
 		br->type = rz_str_dup(rs->type);
 		if (!br->type) {
@@ -638,6 +721,7 @@ static RzPVector /*<RzBinResource *>*/ *pe_resources(RzBinFile *bf) {
 
 		rz_pvector_push(res, br);
 	}
+	PE_(rz_bin_pe_get_clr_resources)(obj, res, &index);
 	return res;
 
 err:
@@ -657,7 +741,8 @@ static RzBinInfo *pe_info(RzBinFile *bf) {
 	struct PE_(rz_bin_pe_obj_t) * bin;
 	SDebugInfo di = { { 0 } };
 	RzBinInfo *ret = RZ_NEW0(RzBinInfo);
-	ut32 claimed_checksum, actual_checksum, pe_overlay;
+	ut32 claimed_checksum, actual_checksum;
+	ut64 pe_overlay;
 
 	if (!ret) {
 		return NULL;
@@ -690,17 +775,17 @@ static RzBinInfo *pe_info(RzBinFile *bf) {
 	}
 	claimed_checksum = PE_(bin_pe_get_claimed_checksum)(bf->o->bin_obj);
 	actual_checksum = PE_(bin_pe_get_actual_checksum)(bf->o->bin_obj);
-	pe_overlay = sdb_num_get(bf->sdb, "pe_overlay.size");
+	pe_overlay = sdb_num_get(bin->kv, "pe_overlay.size");
 	ret->bits = PE_(rz_bin_pe_get_bits)(bf->o->bin_obj);
 	ret->big_endian = PE_(rz_bin_pe_is_big_endian)(bf->o->bin_obj);
 	ret->dbg_info = 0;
 	ret->has_canary = PE_(rz_bin_pe_has_canary)(bf->o->bin_obj);
 	ret->has_nx = haschr(bin, IMAGE_DLL_CHARACTERISTICS_NX_COMPAT);
-	ret->has_pi = haschr(bin, IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE);
+	ret->has_pie = haschr(bin, IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE);
 	ret->claimed_checksum = rz_str_newf("0x%08x", claimed_checksum);
 	ret->actual_checksum = rz_str_newf("0x%08x", actual_checksum);
 	ret->pe_overlay = pe_overlay > 0;
-	ret->signature = bin ? bin->is_signed : false;
+	ret->is_signed = bin ? bin->is_signed : false;
 	Sdb *db = sdb_ns(bf->sdb, "pe", true);
 	sdb_bool_set(db, "canary", ret->has_canary);
 	sdb_bool_set(db, "highva", haschr(bin, IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA));
@@ -805,5 +890,6 @@ static RzPVector /*<RzBinString *>*/ *pe_strings(RzBinFile *bf) {
 		RZ_LOG_ERROR("Failed to search for strings. Abort.\n");
 		return NULL;
 	}
+	PE_(rz_bin_pe_get_clr_user_strings)(bf->o->bin_obj, strings);
 	return strings;
 }

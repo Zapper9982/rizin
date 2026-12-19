@@ -207,11 +207,13 @@ RZ_IPI void rz_bin_object_free(RzBinObject *o) {
 	rz_pvector_free(o->mem);
 	rz_pvector_free(o->sections);
 	rz_pvector_free(o->symbols);
+	rz_pvector_free(o->trycatch);
 	rz_pvector_free(o->vfiles);
 	rz_pvector_free(o->resources);
 	for (ut32 i = 0; i < RZ_BIN_SPECIAL_SYMBOL_LAST; i++) {
 		free(o->binsym[i]);
 	}
+	sdb_free(o->kv);
 	free(o);
 }
 
@@ -308,8 +310,12 @@ RZ_API RZ_BORROW RzBinClass *rz_bin_object_add_class(RZ_NONNULL RzBinObject *o, 
 		if (super && !oclass->super) {
 			oclass->super = rz_str_dup(super);
 		}
-		if (oclass->addr == UT64_MAX) {
+		if (oclass->addr == UT64_MAX && vaddr != UT64_MAX) {
+			// Reinsert to preserve address ordering among duplicate plugin names.
+			rz_pvector_remove_data(o->classes, oclass);
 			oclass->addr = vaddr;
+			// Removal preserves capacity, so reinsertion needs no allocation.
+			rz_pvector_insert_sorted(o->classes, oclass, (RzPVectorComparator)bin_compare_class, NULL);
 		}
 		return oclass;
 	}
@@ -319,8 +325,10 @@ RZ_API RZ_BORROW RzBinClass *rz_bin_object_add_class(RZ_NONNULL RzBinObject *o, 
 		return NULL;
 	}
 
-	rz_pvector_push(o->classes, oclass);
-	rz_pvector_sort(o->classes, (RzPVectorComparator)bin_compare_class, NULL);
+	if (!rz_pvector_insert_sorted(o->classes, oclass, (RzPVectorComparator)bin_compare_class, NULL)) {
+		rz_bin_class_free(oclass);
+		return NULL;
+	}
 	ht_sp_insert(o->name_to_class_object, name, oclass);
 	return oclass;
 }
@@ -542,7 +550,6 @@ RZ_IPI RzBinObject *rz_bin_object_new(RzBinFile *bf, RzBinPlugin *plugin, RzBinO
 		sdb_ns_set(bf->rbin->sdb, fdns, bf->sdb);
 		free(fdns);
 	}
-	bf->sdb->refs++;
 
 	return o;
 }

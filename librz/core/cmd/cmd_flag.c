@@ -54,7 +54,7 @@ static RzList /*<char *>*/ *__childrenFlagsOf(RzCore *core, RzList /*<RzFlagItem
 		if (prefix_len > strlen(f->name)) {
 			continue;
 		}
-		if (rz_cons_is_breaked()) {
+		if (rz_interrupt_is_breaked(core->intr)) {
 			break;
 		}
 		const char *name = f->name;
@@ -142,7 +142,7 @@ static void __printRecursive(RzCore *core, RzList /*<RzFlagItem *>*/ *flags, con
 			continue;
 		}
 		char *pad = rz_str_pad(' ', name_len);
-		rz_cons_printf("%s %s\n", pad, fn + name_len);
+		rz_cons_printf(core->cons, "%s %s\n", pad, fn + name_len);
 		free(pad);
 
 		__printRecursive(core, flags, fn, mode, depth + 1);
@@ -153,6 +153,7 @@ static void __printRecursive(RzCore *core, RzList /*<RzFlagItem *>*/ *flags, con
 typedef struct {
 	RzAnalysisFunction *fcn;
 	RzCmdStateOutput *state;
+	RzCons *cons;
 } PrintFcnLabelsCtx;
 
 static bool print_function_labels_cb(void *user, const ut64 addr, const void *v) {
@@ -165,10 +166,10 @@ static bool print_function_labels_cb(void *user, const ut64 addr, const void *v)
 		pj_end(ctx->state->d.pj);
 		break;
 	case RZ_OUTPUT_MODE_QUIET:
-		rz_cons_printf("%s\n", name);
+		rz_cons_printf(ctx->cons, "%s\n", name);
 		break;
 	case RZ_OUTPUT_MODE_STANDARD:
-		rz_cons_printf("0x%08" PFMT64x " %s   [%s + %" PFMT64d "]\n",
+		rz_cons_printf(ctx->cons, "0x%08" PFMT64x " %s   [%s + %" PFMT64d "]\n",
 			addr,
 			name, ctx->fcn->name,
 			addr - ctx->fcn->addr);
@@ -198,18 +199,15 @@ static bool flag_set_comment(RzFlagItem *item, const char *comment) {
 
 RZ_IPI RzCmdStatus rz_flag_add_handler(RzCore *core, int argc, const char **argv) {
 	RzFlagItem *item;
-	bool addFlag = true;
 	ut64 size = argc > 2 ? rz_num_math(core->num, argv[2]) : 1;
 	if ((item = rz_flag_get_at(core->flags, core->offset, false))) {
 		RZ_LOG_ERROR("Cannot create flag \"%s\" at 0x%" PFMT64x
-			     " because there is already \"%s\" flag\n",
+			     " because there is already \"%s\" flag (use 'f+' to add another flag at the same offset)\n",
 			argv[1],
 			core->offset, item->name);
-		addFlag = false;
+		return RZ_CMD_STATUS_ERROR;
 	}
-	if (addFlag) {
-		item = rz_flag_set(core->flags, argv[1], core->offset, size);
-	}
+	item = rz_flag_set(core->flags, argv[1], core->offset, size);
 	if (!item) {
 		RZ_LOG_ERROR("Cannot create flag \"%s\" at 0x%" PFMT64x "\n", argv[1], core->offset);
 		return RZ_CMD_STATUS_ERROR;
@@ -260,7 +258,7 @@ RZ_IPI RzCmdStatus rz_flag_local_list_handler(RzCore *core, int argc, const char
 		return RZ_CMD_STATUS_ERROR;
 	}
 	rz_cmd_state_output_array_start(state);
-	PrintFcnLabelsCtx ctx = { fcn, state };
+	PrintFcnLabelsCtx ctx = { fcn, state, core->cons };
 	ht_up_foreach(fcn->labels, print_function_labels_cb, &ctx);
 	rz_cmd_state_output_array_end(state);
 	return RZ_CMD_STATUS_OK;
@@ -270,8 +268,9 @@ RZ_IPI RzCmdStatus rz_flag_local_list_all_handler(RzCore *core, int argc, const 
 	RzAnalysisFunction *fcn;
 	RzListIter *it;
 	rz_cmd_state_output_array_start(state);
-	rz_list_foreach (core->analysis->fcns, it, fcn) {
-		if (!fcn->labels->count) {
+	RzList *fcns = rz_analysis_function_list(core->analysis);
+	rz_list_foreach (fcns, it, fcn) {
+		if (!ht_up_size(fcn->labels)) {
 			continue;
 		}
 		if (state->mode == RZ_OUTPUT_MODE_JSON) {
@@ -316,6 +315,35 @@ static int cmpflag(const void *_a, const void *_b, void *user) {
 	return (flag1->offset - flag2->offset);
 }
 
+/**
+ * \brief Describe the already looked up flag \p f relative to \p addr
+ *
+ * \return "name" if \p f starts at \p addr, "name + delta" otherwise
+ */
+static RZ_OWN char *flag_describe_str(RZ_NONNULL RzCore *core, RZ_NONNULL RzFlagItem *f, ut64 addr) {
+	// Print realname if exists and asm.flags.real is enabled
+	const char *name = core->flags->realnames && f->realname ? f->realname : f->name;
+	if (f->offset != addr) {
+		return rz_str_newf("%s + %d", name, (int)(addr - f->offset));
+	}
+	return rz_str_dup(name);
+}
+
+/**
+ * \brief Describe the flag at \p addr as "name" or "name + delta"
+ *
+ * \param strict_offset if true, only a flag starting exactly at \p addr matches
+ * \return the description, or NULL if no flag matches
+ */
+RZ_IPI RZ_OWN char *rz_core_flag_describe_str(RZ_NONNULL RzCore *core, ut64 addr, bool strict_offset) {
+	rz_return_val_if_fail(core, NULL);
+	RzFlagItem *f = rz_flag_get_at(core->flags, addr, !strict_offset);
+	if (!f) {
+		return NULL;
+	}
+	return flag_describe_str(core, f, addr);
+}
+
 RZ_IPI void rz_core_flag_describe(RzCore *core, ut64 addr, bool strict_offset, RzCmdStateOutput *state) {
 	RzFlagItem *f = rz_flag_get_at(core->flags, addr, !strict_offset);
 	if (!f) {
@@ -336,27 +364,21 @@ RZ_IPI void rz_core_flag_describe(RzCore *core, ut64 addr, bool strict_offset, R
 		pj_end(pj);
 		break;
 	case RZ_OUTPUT_MODE_TABLE: {
-		// Print realname if exists and asm.flags.real is enabled
-		const char *name = core->flags->realnames && f->realname ? f->realname : f->name;
-		ut64 paddr = rz_io_v2p(core->io, addr);
-		if (f->offset != addr) {
-			char *descr_name = rz_str_newf("%s + %d", name, (int)(addr - f->offset));
-			rz_table_add_rowf(state->d.t, "ssXXds", f->name, descr_name,
-				addr, paddr, f->size, f->comment);
-			free(descr_name);
-		} else {
-			rz_table_add_rowf(state->d.t, "ssXXds", f->name, name, addr,
-				paddr, f->size, f->comment);
+		char *descr = flag_describe_str(core, f, addr);
+		if (!descr) {
+			break;
 		}
+		ut64 paddr = rz_io_v2p(core->io, addr);
+		rz_table_add_rowf(state->d.t, "ssXXds", f->name, descr, addr,
+			paddr, f->size, f->comment);
+		free(descr);
 		break;
 	}
 	case RZ_OUTPUT_MODE_STANDARD: {
-		// Print realname if exists and asm.flags.real is enabled
-		const char *name = core->flags->realnames && f->realname ? f->realname : f->name;
-		if (f->offset != addr) {
-			rz_cons_printf("%s + %d\n", name, (int)(addr - f->offset));
-		} else {
-			rz_cons_println(name);
+		char *descr = flag_describe_str(core, f, addr);
+		if (descr) {
+			rz_cons_println(core->cons, descr);
+			free(descr);
 		}
 		break;
 	}
@@ -407,9 +429,9 @@ RZ_IPI RzCmdStatus rz_flag_describe_at_handler(RzCore *core, int argc, const cha
 		case RZ_OUTPUT_MODE_STANDARD: {
 			// Print realname if exists and asm.flags.real is enabled
 			if (core->flags->realnames && flag->realname) {
-				rz_cons_println(flag->realname);
+				rz_cons_println(core->cons, flag->realname);
 			} else {
-				rz_cons_println(flag->name);
+				rz_cons_println(core->cons, flag->name);
 			}
 			break;
 		}
@@ -450,14 +472,14 @@ RZ_IPI RzCmdStatus rz_flag_describe_closest_handler(RzCore *core, int argc, cons
 	char *match = (curseek - loff) < (uoff - curseek) ? lmatch : umatch;
 	if (match) {
 		if (*match) {
-			rz_cons_println(match);
+			rz_cons_println(core->cons, match);
 		}
 	}
 	rz_list_free(temp);
 	return RZ_CMD_STATUS_OK;
 }
 
-static void flag_zone_list(RzFlag *f, RzCmdStateOutput *state) {
+static void flag_zone_list(RzCons *cons, RzFlag *f, RzCmdStateOutput *state) {
 	if (!f->zones) {
 		return;
 	}
@@ -475,7 +497,7 @@ static void flag_zone_list(RzFlag *f, RzCmdStateOutput *state) {
 			pj_end(pj);
 			break;
 		case RZ_OUTPUT_MODE_STANDARD:
-			rz_cons_printf("0x08%" PFMT64x "  0x%08" PFMT64x "  %s\n",
+			rz_cons_printf(cons, "0x08%" PFMT64x "  0x%08" PFMT64x "  %s\n",
 				zi->from, zi->to, zi->name);
 			break;
 		default:
@@ -504,12 +526,12 @@ RZ_IPI RzCmdStatus rz_flag_zone_remove_all_handler(RzCore *core, int argc, const
 RZ_IPI RzCmdStatus rz_flag_zone_around_handler(RzCore *core, int argc, const char **argv) {
 	const char *a = NULL, *b = NULL;
 	rz_flag_zone_around(core->flags, core->offset, &a, &b);
-	rz_cons_printf("%s %s\n", a ? a : "~", b ? b : "~");
+	rz_cons_printf(core->cons, "%s %s\n", a ? a : "~", b ? b : "~");
 	return RZ_CMD_STATUS_OK;
 }
 
 RZ_IPI RzCmdStatus rz_flag_zone_list_handler(RzCore *core, int argc, const char **argv, RzCmdStateOutput *state) {
-	flag_zone_list(core->flags, state);
+	flag_zone_list(core->cons, core->flags, state);
 	return RZ_CMD_STATUS_OK;
 }
 
@@ -526,7 +548,7 @@ static bool flagbar_foreach(RzFlagItem *fi, void *user) {
 		min = m->itv.addr;
 		max = m->itv.addr + m->itv.size;
 	}
-	rz_cons_printf("0x%08" PFMT64x " ", fi->offset);
+	rz_cons_printf(u->core->cons, "0x%08" PFMT64x " ", fi->offset);
 	RzBarOptions opts = {
 		.unicode = false,
 		.thinline = false,
@@ -541,14 +563,16 @@ static bool flagbar_foreach(RzFlagItem *fi, void *user) {
 	if (!strbuf) {
 		RZ_LOG_ERROR("Cannot generate rangebar\n");
 	} else {
-		rz_cons_print(rz_strbuf_drain(strbuf));
+		char *bar = rz_strbuf_drain(strbuf);
+		rz_cons_print(u->core->cons, bar);
+		free(bar);
 	}
-	rz_cons_printf("  %s\n", fi->name);
+	rz_cons_printf(u->core->cons, "  %s\n", fi->name);
 	return true;
 }
 
 static void flagbars(RzCore *core, const char *glob) {
-	int cols = rz_cons_get_size(NULL);
+	int cols = rz_cons_get_size(core->cons, NULL);
 	cols -= 80;
 	if (cols < 0) {
 		cols += 80;
@@ -608,7 +632,7 @@ static void flag_tag_print(RzCore *core, const char *tag, RzCmdStateOutput *stat
 		break;
 	}
 	case RZ_OUTPUT_MODE_LONG: {
-		rz_cons_printf("%s:\n", tag);
+		rz_cons_printf(core->cons, "%s:\n", tag);
 		RzList *flags = rz_flag_tags_get(core->flags, tag);
 		if (!flags) {
 			break;
@@ -616,13 +640,13 @@ static void flag_tag_print(RzCore *core, const char *tag, RzCmdStateOutput *stat
 		RzListIter *iter;
 		RzFlagItem *flag;
 		rz_list_foreach (flags, iter, flag) {
-			rz_cons_printf("0x%08" PFMT64x "  %s\n", flag->offset, flag->name);
+			rz_cons_printf(core->cons, "0x%08" PFMT64x "  %s\n", flag->offset, flag->name);
 		}
 		rz_list_free(flags);
 		break;
 	}
 	case RZ_OUTPUT_MODE_STANDARD:
-		rz_cons_printf("%s\n", tag);
+		rz_cons_printf(core->cons, "%s\n", tag);
 		break;
 	default:
 		rz_warn_if_reached();
@@ -637,12 +661,16 @@ RZ_IPI RzCmdStatus rz_flag_tag_list_handler(RzCore *core, int argc, const char *
 	}
 	RzListIter *iter;
 	const char *tag;
-	rz_cmd_state_output_array_start(state);
+	if (state->mode == RZ_OUTPUT_MODE_JSON) {
+		pj_o(state->d.pj);
+	}
 	rz_list_foreach (list, iter, tag) {
 		flag_tag_print(core, tag, state);
 	}
 	rz_list_free(list);
-	rz_cmd_state_output_array_end(state);
+	if (state->mode == RZ_OUTPUT_MODE_JSON) {
+		pj_end(state->d.pj);
+	}
 	return RZ_CMD_STATUS_OK;
 }
 
@@ -654,7 +682,7 @@ RZ_IPI RzCmdStatus rz_flag_tag_search_handler(RzCore *core, int argc, const char
 	RzListIter *iter;
 	RzFlagItem *flag;
 	rz_list_foreach (flags, iter, flag) {
-		rz_cons_printf("0x%08" PFMT64x "  %s\n", flag->offset, flag->name);
+		rz_cons_printf(core->cons, "0x%08" PFMT64x "  %s\n", flag->offset, flag->name);
 	}
 	return RZ_CMD_STATUS_OK;
 }
@@ -687,7 +715,7 @@ static void flag_ordinals(RzCore *core, const char *glob) {
 	free(pfx);
 }
 
-static void print_space_stack(RzFlag *f, int ordinal, const char *name, bool selected, RzCmdStateOutput *state) {
+static void print_space_stack(RzCons *cons, RzFlag *f, int ordinal, const char *name, bool selected, RzCmdStateOutput *state) {
 	switch (state->mode) {
 	case RZ_OUTPUT_MODE_JSON: {
 		char *ename = rz_str_escape(name);
@@ -703,7 +731,7 @@ static void print_space_stack(RzFlag *f, int ordinal, const char *name, bool sel
 		break;
 	}
 	default:
-		rz_cons_printf("%-2d %s%s\n", ordinal, name, selected ? " (selected)" : "");
+		rz_cons_printf(cons, "%-2d %s%s\n", ordinal, name, selected ? " (selected)" : "");
 		break;
 	}
 }
@@ -757,10 +785,10 @@ RZ_IPI RzCmdStatus rz_flag_space_stack_list_handler(RzCore *core, int argc, cons
 	char *space;
 	int i = 0;
 	rz_list_foreach (core->flags->spaces.spacestack, iter, space) {
-		print_space_stack(core->flags, i++, space, false, state);
+		print_space_stack(core->cons, core->flags, i++, space, false, state);
 	}
 	const char *cur_name = rz_flag_space_cur_name(core->flags);
-	print_space_stack(core->flags, i++, cur_name, true, state);
+	print_space_stack(core->cons, core->flags, i++, cur_name, true, state);
 	return RZ_CMD_STATUS_OK;
 }
 
@@ -803,7 +831,7 @@ RZ_IPI RzCmdStatus rz_flag_exists_handler(RzCore *core, int argc, const char **a
 }
 
 RZ_IPI RzCmdStatus rz_flag_distance_handler(RzCore *core, int argc, const char **argv) {
-	rz_cons_printf("%d\n", flag_to_flag(core, argv[1]));
+	rz_cons_printf(core->cons, "%d\n", flag_to_flag(core, argv[1]));
 	return RZ_CMD_STATUS_OK;
 }
 
@@ -819,7 +847,7 @@ RZ_IPI RzCmdStatus rz_flag_length_handler(RzCore *core, int argc, const char **a
 		return RZ_CMD_STATUS_ERROR;
 	}
 	if (argc < 2) {
-		rz_cons_printf("0x%08" PFMT64x "\n", item->size);
+		rz_cons_printf(core->cons, "0x%08" PFMT64x "\n", item->size);
 	} else {
 		item->size = rz_num_math(core->num, argv[1]);
 	}
@@ -834,9 +862,9 @@ RZ_IPI RzCmdStatus rz_flag_realname_handler(RzCore *core, int argc, const char *
 		return RZ_CMD_STATUS_ERROR;
 	}
 	if (argc < 3) {
-		rz_cons_printf("%s\n", item->realname);
+		rz_cons_printf(core->cons, "%s\n", item->realname);
 	} else {
-		rz_flag_item_set_realname(item, argv[2]);
+		rz_flag_item_set_realname(core->flags, item, argv[2]);
 	}
 	return RZ_CMD_STATUS_OK;
 }
@@ -858,7 +886,7 @@ RZ_IPI RzCmdStatus rz_flag_color_handler(RzCore *core, int argc, const char **ar
 	}
 	const char *ret = rz_flag_item_set_color(fi, argv[2]);
 	if (ret) {
-		rz_cons_println(ret);
+		rz_cons_println(core->cons, ret);
 	}
 	return RZ_CMD_STATUS_OK;
 }
@@ -878,7 +906,7 @@ RZ_IPI RzCmdStatus rz_flag_comment_handler(RzCore *core, int argc, const char **
 			RZ_LOG_ERROR("Cannot find the flag\n");
 			return RZ_CMD_STATUS_ERROR;
 		} else if (item->comment) {
-			rz_cons_println(item->comment);
+			rz_cons_println(core->cons, item->comment);
 		}
 	}
 	return RZ_CMD_STATUS_OK;
@@ -913,7 +941,7 @@ RZ_IPI RzCmdStatus rz_flag_hexdump_handler(RzCore *core, int argc, const char **
 		RZ_LOG_ERROR("Cannot find flag '%s'\n", argv[1]);
 		return RZ_CMD_STATUS_ERROR;
 	}
-	rz_cons_printf("0x%08" PFMT64x "\n", item->offset);
+	rz_cons_printf(core->cons, "0x%08" PFMT64x "\n", item->offset);
 	// FIXME: Use the API directly instead of calling the command
 	snprintf(cmd, sizeof(cmd), "px@%" PFMT64d ":%" PFMT64d, item->offset, item->size);
 	rz_core_cmd0(core, cmd);
@@ -923,19 +951,19 @@ RZ_IPI RzCmdStatus rz_flag_hexdump_handler(RzCore *core, int argc, const char **
 RZ_IPI RzCmdStatus rz_flag_range_handler(RzCore *core, int argc, const char **argv, RzCmdStateOutput *state) {
 	if (argc > 1) {
 		ut64 size = rz_num_math(core->num, argv[1]);
-		rz_core_flag_range_print(core->flags, state, core->offset, core->offset + size);
+		rz_core_flag_range_print(core->flags, state, core->offset, core->offset + size, core->cons);
 	} else {
-		rz_core_flag_range_print(core->flags, state, core->offset, core->offset + core->blocksize);
+		rz_core_flag_range_print(core->flags, state, core->offset, core->offset + core->blocksize, core->cons);
 	}
 	return RZ_CMD_STATUS_OK;
 }
 
 RZ_IPI RzCmdStatus rz_flag_list_at_handler(RzCore *core, int argc, const char **argv, RzCmdStateOutput *state) {
-	rz_core_flag_range_print(core->flags, state, core->offset, core->offset + 1);
+	rz_core_flag_range_print(core->flags, state, core->offset, core->offset + 1, core->cons);
 	return RZ_CMD_STATUS_OK;
 }
 
 RZ_IPI RzCmdStatus rz_flag_list_handler(RzCore *core, int argc, const char **argv, RzCmdStateOutput *state) {
-	rz_core_flag_print(core->flags, state);
+	rz_core_flag_print(core->flags, state, core->cons);
 	return RZ_CMD_STATUS_OK;
 }

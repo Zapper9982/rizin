@@ -35,3 +35,30 @@ false
 EOF
 RUN
 
+NAME=noreturn caller block has no fall-through (#2725)
+FILE=bins/mach0/ls-osx-x86_64
+CMDS=<<EOF
+aaa
+afb @ sym.func.1000044bd~^0x1000044bd
+afb @ entry0~^0x100001407
+EOF
+EXPECT=<<EOF
+0x1000044bd 0x1000044eb 00:0000 46
+0x100001407 0x10000140c 00:0000 5
+EOF
+RUN
+
+NAME=noreturn by name of functions made after their callers
+FILE=bins/hppa/hppa-noret
+CMDS=<<EOF
+aaa
+afi @ sym.imp.exit~noreturn
+afi @ 0x10248~noreturn
+afl~entry0
+EOF
+EXPECT=<<EOF
+noreturn: true
+noreturn: true
+0x00010228    1 12           entry0
+EOF
+RUN

@@ -39,18 +39,20 @@ static ut64 get_got_entry(ELFOBJ *bin, RzBinElfReloc *rel) {
 }
 
 static ut64 get_import_addr_mips(ELFOBJ *bin, RzBinElfReloc *rel) {
-	ut64 jmprel_addr;
-	ut64 got_addr;
-	ut64 dt_pltrelsz;
-
-	if (!Elf_(rz_bin_elf_get_dt_info)(bin, DT_JMPREL, &jmprel_addr) || !Elf_(rz_bin_elf_get_dt_info)(bin, DT_MIPS_PLTGOT, &got_addr) || !Elf_(rz_bin_elf_get_dt_info)(bin, DT_PLTRELSZ, &dt_pltrelsz)) {
+	if (!bin->elfctx) {
 		return UT64_MAX;
 	}
 
-	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, got_addr, 0x2);
+	if (bin->elfctx->mips_got_addr == ELF_ADDR_MAX ||
+		bin->elfctx->jmprel == ELF_ADDR_MAX ||
+		bin->elfctx->pltrelsz == ELF_ADDR_MAX) {
+		return UT64_MAX;
+	}
+
+	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, bin->elfctx->mips_got_addr, 0x2);
 
 	ut8 buf[1024];
-	ut64 plt_addr = jmprel_addr + dt_pltrelsz;
+	ut64 plt_addr = bin->elfctx->jmprel + bin->elfctx->pltrelsz;
 	ut64 p_plt_addr = Elf_(rz_bin_elf_v2p)(bin, plt_addr);
 	int res = rz_buf_read_at(bin->b, p_plt_addr, buf, sizeof(buf));
 	if (res != sizeof(buf)) {
@@ -64,6 +66,138 @@ static ut64 get_import_addr_mips(ELFOBJ *bin, RzBinElfReloc *rel) {
 	return plt_addr;
 }
 
+#define PARISC_ADDIL      0x0a // addil L%x,b,r1
+#define PARISC_LDO_R1_R22 0x34360000 // ldo x(r1),r22
+#define PARISC_LDW_R1_R21 0x48350000 // ldw x(r1),r21
+#define PARISC_LDW_R1_R19 0x48330000 // ldw x(r1),r19
+#define PARISC_LDW_R22    0x0ec01095 // ldw 0(r22),r21
+#define PARISC_LDW_R22_GP 0x0ec81093 // ldw 4(r22),r19
+#define PARISC_BV_R21     0xeaa0c000 // bv r0(r21)
+#define PARISC_LDD_DP_R1  0x53610000 // ldd x(dp),r1
+#define PARISC_LDD_DP_DP  0x537b0000 // ldd x(dp),dp
+#define PARISC_BVE_R1     0xe820d000 // bve (r1)
+#define PARISC_LDD_MASK   0xffff000e
+#define PARISC_IM14_MASK  0xffffc000
+
+/// Value of the 21-bit immediate of ADDIL, already shifted into place
+static ut32 parisc_im21(ut32 w) {
+	ut32 v = w & 1;
+	v = (v << 11) | ((w >> 1) & 0x7ff);
+	v = (v << 2) | ((w >> 14) & 3);
+	v = (v << 5) | ((w >> 16) & 0x1f);
+	v = (v << 2) | ((w >> 12) & 3);
+	return v << 11;
+}
+
+/// Value of the 14-bit displacement, its sign being the lowest bit
+static st32 parisc_im14(ut32 w) {
+	st32 v = (w & 0x3fff) >> 1;
+	return w & 1 ? v - 0x2000 : v;
+}
+
+/// In wide mode the two space-register bits extend the signed displacement.
+static st32 parisc_im16(ut32 w) {
+	st32 high = (w >> 1) & 0x6000;
+	return parisc_im14(w) + ((w & 1) ? -high : high);
+}
+
+/**
+ * \brief Get the PLT slot loaded by a PA-RISC import stub starting at \p w.
+ *
+ * Stubs load the function address and gp from the slot after addil of its
+ * offset to gp, held by dp or r19, through ldo into r22 or directly.
+ * Wide stubs load both doublewords directly from dp across a bve.
+ *
+ * \return The slot address, or UT64_MAX if \p w is no stub.
+ */
+static ut64 parisc_stub_slot(const ut32 *w, size_t n, ut64 gp) {
+	if (sizeof(Elf_(Addr)) == 8) {
+		if (n < 3 || (w[0] & PARISC_LDD_MASK) != PARISC_LDD_DP_R1 ||
+			w[1] != PARISC_BVE_R1 || (w[2] & PARISC_LDD_MASK) != PARISC_LDD_DP_DP) {
+			return UT64_MAX;
+		}
+		st32 off = parisc_im16(w[0]);
+		return parisc_im16(w[2]) == off + 8 ? gp + off : UT64_MAX;
+	}
+
+	if (n < 4 || w[0] >> 26 != PARISC_ADDIL) {
+		return UT64_MAX;
+	}
+	ut32 base = (w[0] >> 21) & 0x1f;
+	if (base != 27 && base != 19) {
+		return UT64_MAX;
+	}
+	ut32 off = parisc_im21(w[0]) + (ut32)parisc_im14(w[1]);
+	if ((w[1] & PARISC_IM14_MASK) == PARISC_LDO_R1_R22) {
+		return n >= 5 && w[2] == PARISC_LDW_R22 && w[3] == PARISC_BV_R21 && w[4] == PARISC_LDW_R22_GP
+			? (ut32)(gp + off)
+			: UT64_MAX;
+	}
+	if ((w[1] & PARISC_IM14_MASK) == PARISC_LDW_R1_R21 && w[2] == PARISC_BV_R21 &&
+		(w[3] & PARISC_IM14_MASK) == PARISC_LDW_R1_R19 && parisc_im14(w[3]) == parisc_im14(w[1]) + 4) {
+		return (ut32)(gp + off);
+	}
+	return UT64_MAX;
+}
+
+static bool parisc_add_segment_stubs(ELFOBJ *bin, HtUU *stubs, ut64 offset, ut64 vaddr, ut64 size) {
+	size_t n = size / 4;
+	ut32 *words = n ? RZ_NEWS(ut32, n) : NULL;
+	if (!words) {
+		return !n;
+	}
+	for (size_t i = 0; i < n; i++) {
+		if (!rz_buf_read_ble32_at(bin->b, offset + i * 4, &words[i], bin->big_endian)) {
+			n = i;
+			break;
+		}
+	}
+	for (size_t i = 0; i < n; i++) {
+		ut64 slot = parisc_stub_slot(words + i, n - i, bin->elfctx->got_addr);
+		if (slot != UT64_MAX) {
+			// stubs may repeat in distant parts of the text, keep the first
+			ht_uu_insert(stubs, slot, vaddr + i * 4);
+		}
+	}
+	free(words);
+	return true;
+}
+
+/// Map the PLT slot of every import to the stub its callers branch to.
+static HtUU *parisc_import_stubs_new(ELFOBJ *bin) {
+	HtUU *stubs = ht_uu_new();
+	if (!stubs) {
+		return NULL;
+	}
+	RzBinElfSegment *segment;
+	rz_bin_elf_foreach_segments(bin, segment) {
+		if (!segment->is_valid || segment->data.p_type != PT_LOAD || !(segment->data.p_flags & PF_X)) {
+			continue;
+		}
+		ut64 size = RZ_MIN(segment->data.p_filesz, bin->size);
+		if (!parisc_add_segment_stubs(bin, stubs, segment->data.p_offset, segment->data.p_vaddr, size)) {
+			ht_uu_free(stubs);
+			return NULL;
+		}
+	}
+	return stubs;
+}
+
+static ut64 get_import_addr_parisc(ELFOBJ *bin, RzBinElfReloc *rel) {
+	if (rel->type != R_PARISC_IPLT || !bin->elfctx || bin->elfctx->got_addr == ELF_ADDR_MAX) {
+		return UT64_MAX;
+	}
+	if (!bin->elfctx->parisc_import_stubs) {
+		bin->elfctx->parisc_import_stubs = parisc_import_stubs_new(bin);
+		if (!bin->elfctx->parisc_import_stubs) {
+			return UT64_MAX;
+		}
+	}
+	bool found = false;
+	ut64 stub = ht_uu_find(bin->elfctx->parisc_import_stubs, rel->vaddr, &found);
+	return found ? stub : UT64_MAX;
+}
+
 /**
  * \brief Determines and returns the import address for the given relocation
  * for the Hexagon architecture.
@@ -73,19 +207,17 @@ static ut64 get_import_addr_mips(ELFOBJ *bin, RzBinElfReloc *rel) {
  *
  * \return The import address or UT64_MAX in case of failure.
  */
-static ut64 get_import_addr_hexagon(ELFOBJ *eo, RzBinElfReloc *rel) {
-	ut64 got_addr = 0;
-
-	if (!Elf_(rz_bin_elf_get_dt_info)(eo, DT_PLTGOT, &got_addr) || got_addr == UT64_MAX) {
+static ut64 get_import_addr_hexagon(ELFOBJ *bin, RzBinElfReloc *rel) {
+	if (bin->elfctx && bin->elfctx->got_addr == ELF_ADDR_MAX) {
 		return UT64_MAX;
 	}
 
-	ut64 plt_addr = get_got_entry(eo, rel);
+	ut64 plt_addr = get_got_entry(bin, rel);
 	if (plt_addr == UT64_MAX) {
 		return UT64_MAX;
 	}
 
-	const ut64 pos = COMPUTE_PLTGOT_POSITION(rel, got_addr, 0x3);
+	const ut64 pos = COMPUTE_PLTGOT_POSITION(rel, bin->elfctx->got_addr, 0x3);
 
 	switch (rel->type) {
 	default: UNHANDL_IMPORT("Hexagon", rel->type);
@@ -95,9 +227,7 @@ static ut64 get_import_addr_hexagon(ELFOBJ *eo, RzBinElfReloc *rel) {
 }
 
 static ut64 get_import_addr_loongarch(ELFOBJ *bin, RzBinElfReloc *rel) {
-	ut64 got_addr;
-
-	if (!Elf_(rz_bin_elf_get_dt_info)(bin, DT_PLTGOT, &got_addr)) {
+	if (bin->elfctx && bin->elfctx->got_addr == ELF_ADDR_MAX) {
 		return UT64_MAX;
 	}
 
@@ -106,14 +236,12 @@ static ut64 get_import_addr_loongarch(ELFOBJ *bin, RzBinElfReloc *rel) {
 		return UT64_MAX;
 	}
 
-	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, got_addr, 0x2);
+	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, bin->elfctx->got_addr, 0x2);
 	return plt_addr + LOONGARCH_PLT_OFFSET + pos * LOONGARCH_PLT_ENTRY_SIZE;
 }
 
 static ut64 get_import_addr_riscv(ELFOBJ *bin, RzBinElfReloc *rel) {
-	ut64 got_addr;
-
-	if (!Elf_(rz_bin_elf_get_dt_info)(bin, DT_PLTGOT, &got_addr)) {
+	if (bin->elfctx && bin->elfctx->got_addr == ELF_ADDR_MAX) {
 		return UT64_MAX;
 	}
 
@@ -122,7 +250,7 @@ static ut64 get_import_addr_riscv(ELFOBJ *bin, RzBinElfReloc *rel) {
 		return UT64_MAX;
 	}
 
-	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, got_addr, 0x2);
+	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, bin->elfctx->got_addr, 0x2);
 	return plt_addr + RISCV_PLT_OFFSET + pos * RISCV_PLT_ENTRY_SIZE;
 }
 
@@ -136,13 +264,11 @@ static ut64 get_import_addr_sparc(ELFOBJ *bin, RzBinElfReloc *rel) {
 }
 
 static ut64 get_import_addr_ppc(ELFOBJ *bin, RzBinElfReloc *rel) {
-	ut64 plt_addr;
-
-	if (!Elf_(rz_bin_elf_get_dt_info)(bin, DT_PLTGOT, &plt_addr)) {
+	if (bin->elfctx && bin->elfctx->got_addr == ELF_ADDR_MAX) {
 		return UT64_MAX;
 	}
 
-	ut64 p_plt_addr = Elf_(rz_bin_elf_v2p)(bin, plt_addr);
+	ut64 p_plt_addr = Elf_(rz_bin_elf_v2p)(bin, bin->elfctx->got_addr);
 	if (p_plt_addr == UT64_MAX) {
 		return UT64_MAX;
 	}
@@ -153,7 +279,7 @@ static ut64 get_import_addr_ppc(ELFOBJ *bin, RzBinElfReloc *rel) {
 	}
 
 	ut64 nrel = Elf_(rz_bin_elf_get_num_relocs_dynamic_plt)(bin);
-	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, plt_addr, 0x0);
+	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, bin->elfctx->got_addr, 0x0);
 
 	ut64 base = tmp;
 
@@ -170,20 +296,18 @@ static ut64 get_import_addr_ppc(ELFOBJ *bin, RzBinElfReloc *rel) {
 }
 
 static ut64 get_import_addr_x86_manual(ELFOBJ *bin, RzBinElfReloc *rel) {
-	ut64 got_addr;
-
-	if (!Elf_(rz_bin_elf_get_dt_info)(bin, DT_PLTGOT, &got_addr)) {
+	if (bin->elfctx && bin->elfctx->got_addr == ELF_ADDR_MAX) {
 		return UT64_MAX;
 	}
 
-	ut64 got_offset = Elf_(rz_bin_elf_v2p)(bin, got_addr);
+	ut64 got_offset = Elf_(rz_bin_elf_v2p)(bin, bin->elfctx->got_addr);
 	if (got_offset == UT64_MAX) {
 		return UT64_MAX;
 	}
 
 	// XXX HACK ALERT!!!! full relro?? try to fix it
 	// will there always be .plt.got, what would happen if is .got.plt?
-	RzBinElfSection *s = Elf_(rz_bin_elf_get_section_with_name)(bin, ".plt.got");
+	RzBinElfSection *s = bin->elfctx->plt_got;
 	if (Elf_(rz_bin_elf_has_relro)(bin) < RZ_BIN_ELF_PART_RELRO || !s) {
 		return UT64_MAX;
 	}
@@ -236,16 +360,13 @@ static ut64 get_import_addr_x86(ELFOBJ *bin, RzBinElfReloc *rel) {
 		return get_import_addr_x86_manual(bin, rel);
 	}
 
-	RzBinElfSection *pltsec_section = Elf_(rz_bin_elf_get_section_with_name)(bin, ".plt.sec");
-
+	RzBinElfSection *pltsec_section = bin->elfctx->plt_sec;
 	if (pltsec_section) {
-		ut64 got_addr;
-
-		if (!Elf_(rz_bin_elf_get_dt_info)(bin, DT_PLTGOT, &got_addr)) {
+		if (bin->elfctx && bin->elfctx->got_addr == ELF_ADDR_MAX) {
 			return UT64_MAX;
 		}
 
-		ut64 pos = COMPUTE_PLTGOT_POSITION(rel, got_addr, 0x3);
+		ut64 pos = COMPUTE_PLTGOT_POSITION(rel, bin->elfctx->got_addr, 0x3);
 		return pltsec_section->rva + pos * X86_PLT_ENTRY_SIZE;
 	}
 
@@ -253,9 +374,7 @@ static ut64 get_import_addr_x86(ELFOBJ *bin, RzBinElfReloc *rel) {
 }
 
 static ut64 get_import_addr_arm(ELFOBJ *bin, RzBinElfReloc *rel) {
-	ut64 got_addr;
-
-	if (!Elf_(rz_bin_elf_get_dt_info)(bin, DT_PLTGOT, &got_addr)) {
+	if (bin->elfctx && bin->elfctx->got_addr == ELF_ADDR_MAX) {
 		return UT64_MAX;
 	}
 
@@ -264,7 +383,7 @@ static ut64 get_import_addr_arm(ELFOBJ *bin, RzBinElfReloc *rel) {
 		return UT64_MAX;
 	}
 
-	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, got_addr, 0x3);
+	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, bin->elfctx->got_addr, 0x3);
 
 	switch (rel->type) {
 	case R_ARM_JUMP_SLOT:
@@ -273,15 +392,21 @@ static ut64 get_import_addr_arm(ELFOBJ *bin, RzBinElfReloc *rel) {
 			plt_addr--;
 		}
 		return plt_addr;
+	case R_ARM_GLOB_DAT:
+		/* fall-thru */
+	case R_ARM_ABS32:
+		/* fall-thru */
+	case R_ARM_REL32:
+		/* fall-thru */
+	case R_ARM_COPY:
+		return rel->vaddr;
 	default: UNHANDL_IMPORT("ARM", rel->type);
 	}
 	return UT64_MAX;
 }
 
 static ut64 get_import_addr_aarch64(ELFOBJ *bin, RzBinElfReloc *rel) {
-	ut64 got_addr;
-
-	if (!Elf_(rz_bin_elf_get_dt_info)(bin, DT_PLTGOT, &got_addr)) {
+	if (bin->elfctx && bin->elfctx->got_addr == ELF_ADDR_MAX) {
 		return UT64_MAX;
 	}
 
@@ -290,7 +415,7 @@ static ut64 get_import_addr_aarch64(ELFOBJ *bin, RzBinElfReloc *rel) {
 		return UT64_MAX;
 	}
 
-	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, got_addr, 0x3);
+	ut64 pos = COMPUTE_PLTGOT_POSITION(rel, bin->elfctx->got_addr, 0x3);
 
 	switch (rel->type) {
 	case R_ARM_JUMP_SLOT: // AArch64 supports ARM32 relocs.
@@ -316,8 +441,7 @@ static ut64 get_import_addr_alpha(ELFOBJ *bin, RzBinElfReloc *rel) {
 	if (rel->type != R_ALPHA_JMP_SLOT) {
 		UNHANDL_IMPORT("Alpha", rel->type);
 	}
-	ut64 got_addr;
-	if (!Elf_(rz_bin_elf_get_dt_info)(bin, DT_PLTGOT, &got_addr)) {
+	if (bin->elfctx && bin->elfctx->got_addr == ELF_ADDR_MAX) {
 		return UT64_MAX;
 	}
 	ut64 plt_addr = get_got_entry(bin, rel);
@@ -325,15 +449,15 @@ static ut64 get_import_addr_alpha(ELFOBJ *bin, RzBinElfReloc *rel) {
 		return UT64_MAX;
 	}
 
-	const ut64 pos = COMPUTE_PLTGOT_POSITION(rel, got_addr, 0x3);
+	const ut64 pos = COMPUTE_PLTGOT_POSITION(rel, bin->elfctx->got_addr, 0x3);
 	return plt_addr + pos * 16 + 32;
 }
 
 /**
  * \brief Determines and returns the import address for the given relocation.
  *
- * \param eo The Elf object.
- * \param rel The Elf relocation to get the address for.
+ * \param bin The Elf object.
+ * \param reloc The Elf relocation to get the address for.
  *
  * \return The import address or UT64_MAX in case of failure.
  */
@@ -350,6 +474,8 @@ static ut64 get_import_addr_aux(ELFOBJ *bin, RzBinElfReloc *reloc) {
 	case EM_MIPS_X:
 	case EM_IMG1:
 		return get_import_addr_mips(bin, reloc);
+	case EM_PARISC:
+		return get_import_addr_parisc(bin, reloc);
 	case EM_RISCV:
 		return get_import_addr_riscv(bin, reloc);
 	case EM_SPARC:
@@ -398,15 +524,23 @@ static ut64 get_import_offset(ELFOBJ *bin, RzBinElfSymbol *symbol) {
 }
 
 static void convert_elf_symbol_to_elf_import(ELFOBJ *bin, RzBinElfSymbol *symbol) {
-	if (symbol->vaddr && symbol->vaddr != UT64_MAX) {
+	bool has_value = symbol->vaddr && symbol->vaddr != UT64_MAX;
+	bool wide_function = sizeof(Elf_(Addr)) == 8 && bin->ehdr.e_machine == EM_PARISC &&
+		RZ_STR_EQ(symbol->type, RZ_BIN_TYPE_FUNC_STR);
+	// HP-UX imports can name a descriptor in data even when a code stub is available.
+	if (has_value && !wide_function) {
 		return;
 	}
 
-	symbol->vaddr = get_import_offset(bin, symbol);
-	if (symbol->vaddr == UT64_MAX) {
+	ut64 stub = get_import_offset(bin, symbol);
+	if (stub == UT64_MAX && has_value) {
 		return;
 	}
-	symbol->size = 16;
+	symbol->vaddr = stub;
+	if (stub == UT64_MAX) {
+		return;
+	}
+	symbol->size = wide_function ? 12 : 16;
 	symbol->paddr = Elf_(rz_bin_elf_v2p)(bin, symbol->vaddr);
 }
 

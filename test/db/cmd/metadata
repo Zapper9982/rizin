@@ -175,13 +175,14 @@ RUN
 NAME=format memory metadata
 FILE==
 CMDS=<<EOF
+e asm.arch=x86
 wx 41424344
 Cf 4 x
 pd 1
 EOF
 EXPECT=<<EOF
             0x00000000 pf x # size=4
-0x00000000 = 0x44434241
+0x00000000 = 0x44434241 [LE]
 EOF
 RUN
 
@@ -573,7 +574,7 @@ CMDS=<<EOF
 s 0x100
 w abcd
 Csb 4
-Cf 8 xx
+Cf 8 x4x
 C
 echo ----
 Cs-
@@ -584,9 +585,9 @@ C
 EOF
 EXPECT=<<EOF
 0x00000100 ascii[4] "abcd"
-0x00000100 format 8 xx
+0x00000100 format 8 x4x
 ----
-0x00000100 format 8 xx
+0x00000100 format 8 x4x
 ----
 EOF
 RUN
@@ -597,7 +598,7 @@ CMDS=<<EOF
 s 0x100
 w abcd
 Csb 4
-Cf 8 xx
+Cf 8 x4x
 CCu a string
 C
 echo ----
@@ -606,7 +607,7 @@ C
 EOF
 EXPECT=<<EOF
 0x00000100 ascii[4] "abcd"
-0x00000100 format 8 xx
+0x00000100 format 8 x4x
 0x00000100 CCu "a string"
 ----
 EOF
@@ -696,17 +697,17 @@ RUN
 
 NAME=Csl
 FILE=bins/arm/crackme.arm32.bin
-ARGS=-A -a arm -b 32 -m 0x8000000
+ARGS=-A -a arm -b 32 -E little -m 0x8000000
 CMDS=<<EOF
 Csl
 EOF
 EXPECT=<<EOF
-0x08002364 ascii[23] "Bare_Metal_Crackme_01"
-0x0800237c ascii[59] "Enter_the_correct_combination_of_signals_and_press_button."
-0x080023b8 ascii[19] "__________________"
-0x080023cc ascii[19] "Success"
-0x080023e0 ascii[33] "The_flag_is:_XXXXXXXXXXXXXXXXXX"
-0x08002404 ascii[36] "Unlock_criteria_not_met._Try_again"
+0x08002364 ascii[23] "\nBare Metal Crackme 01"
+0x0800237c ascii[59] "Enter the correct combination of signals and press button."
+0x080023b8 ascii[19] "******************"
+0x080023cc ascii[19] "*** Success!!! ***"
+0x080023e0 ascii[33] "\tThe flag is: XXXXXXXXXXXXXXXXXX"
+0x08002404 ascii[36] "Unlock criteria not met. Try again!"
 EOF
 RUN
 

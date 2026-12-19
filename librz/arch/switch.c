@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2014-2019 dso <dso@rice.edu>
 // SPDX-License-Identifier: LGPL-3.0-only
 
-#include <rz_analysis.h>
+#include "analysis_private.h"
 
 static RzAnalysisSwitchOp *__switch_op_new(void) {
 	RzAnalysisSwitchOp *swop = RZ_NEW0(RzAnalysisSwitchOp);
@@ -49,8 +49,9 @@ RZ_API void rz_analysis_switch_op_free(RzAnalysisSwitchOp *swop) {
 RZ_API RzAnalysisCaseOp *rz_analysis_switch_op_add_case(RzAnalysisSwitchOp *swop, ut64 addr, ut64 value, ut64 jump) {
 	rz_return_val_if_fail(swop && addr != UT64_MAX, NULL);
 	RzAnalysisCaseOp *caseop = rz_analysis_case_op_new(addr, value, jump);
-	if (caseop) {
-		rz_list_append(swop->cases, caseop);
+	if (caseop && !rz_list_append(swop->cases, caseop)) {
+		free(caseop);
+		return NULL;
 	}
 	return caseop;
 }

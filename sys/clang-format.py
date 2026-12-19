@@ -20,6 +20,9 @@ dirlist = [
     "subprojects/rzqnx",
     "subprojects/rzw32dbg_wrap",
     "subprojects/rzwinkd",
+    "subprojects/rzheap/rz_jemalloc",
+    "subprojects/rzheap/rz_glibc",
+    "subprojects/rzheap/rz_windows",
     "test/unit",
 ]
 

@@ -28,7 +28,7 @@ RZ_API void rz_assert_log(RzLogLevel level, const char *fmt, ...) RZ_PRINTF_CHEC
 
 #define rz_warn_if_fail(expr) \
 	do { \
-		if (!(expr)) { \
+		if (RZ_UNLIKELY(!(expr))) { \
 			rz_assert_log(RZ_LOGLVL_WARN, "(%s:%d):%s%s runtime check failed: (%s)\n", \
 				__FILE__, __LINE__, RZ_FUNCTION, RZ_FUNCTION[0] ? ":" : "", #expr); \
 		} \
@@ -117,35 +117,35 @@ RZ_API void rz_assert_log(RzLogLevel level, const char *fmt, ...) RZ_PRINTF_CHEC
  */
 #define rz_return_if_fail(expr) \
 	do { \
-		if (!(expr)) { \
-			H_LOG_(RZ_LOGLVL_WARN, "%s: assertion '%s' failed (line %d)\n", RZ_FUNCTION, #expr, __LINE__); \
+		if (RZ_UNLIKELY(!(expr))) { \
+			H_LOG_(RZ_LOGLVL_WARN, "%s: assertion '%s' failed (line %d); exiting function\n", RZ_FUNCTION, #expr, __LINE__); \
 			return; \
 		} \
 	} while (0)
 
 #define rz_return_val_if_fail(expr, val) \
 	do { \
-		if (!(expr)) { \
-			H_LOG_(RZ_LOGLVL_WARN, "%s: assertion '%s' failed (line %d)\n", RZ_FUNCTION, #expr, __LINE__); \
+		if (RZ_UNLIKELY(!(expr))) { \
+			H_LOG_(RZ_LOGLVL_WARN, "%s: assertion '%s' failed (line %d); returning %s\n", RZ_FUNCTION, #expr, __LINE__, #val); \
 			return (val); \
 		} \
 	} while (0)
 
 #define rz_return_if_reached() \
 	do { \
-		H_LOG_(RZ_LOGLVL_ERROR, "file %s: line %d (%s): should not be reached\n", __FILE__, __LINE__, RZ_FUNCTION); \
+		H_LOG_(RZ_LOGLVL_ERROR, "file %s: line %d (%s): should not be reached; exiting function\n", __FILE__, __LINE__, RZ_FUNCTION); \
 		return; \
 	} while (0)
 
 #define rz_return_val_if_reached(val) \
 	do { \
-		H_LOG_(RZ_LOGLVL_ERROR, "file %s: line %d (%s): should not be reached\n", __FILE__, __LINE__, RZ_FUNCTION); \
+		H_LOG_(RZ_LOGLVL_ERROR, "file %s: line %d (%s): should not be reached; returning %s\n", __FILE__, __LINE__, RZ_FUNCTION, #val); \
 		return (val); \
 	} while (0)
 
 #define rz_goto_if_fail(expr, where) \
 	do { \
-		if (!(expr)) { \
+		if (RZ_UNLIKELY(!(expr))) { \
 			H_LOG_(RZ_LOGLVL_WARN, "%s: assertion '%s' failed (line %d); jumping to %s\n", RZ_FUNCTION, #expr, __LINE__, #where); \
 			goto where; \
 		} \
@@ -159,7 +159,7 @@ RZ_API void rz_assert_log(RzLogLevel level, const char *fmt, ...) RZ_PRINTF_CHEC
 
 #define rz_break_if_fail(expr) \
 	{ \
-		if (!(expr)) { \
+		if (RZ_UNLIKELY(!(expr))) { \
 			H_LOG_(RZ_LOGLVL_WARN, "%s: assertion '%s' failed (line %d); exiting loop\n", RZ_FUNCTION, #expr, __LINE__); \
 			break; \
 		} \
@@ -178,18 +178,26 @@ RZ_API void rz_assert_log(RzLogLevel level, const char *fmt, ...) RZ_PRINTF_CHEC
 #define rz_return_if_fail(expr) \
 	do { \
 		assert(expr); \
+		if (!(expr)) { \
+			return; \
+		} \
 	} while (0)
 #define rz_return_val_if_fail(expr, val) \
 	do { \
 		assert(expr); \
+		if (!(expr)) { \
+			return (val); \
+		} \
 	} while (0)
 #define rz_return_if_reached() \
 	do { \
 		assert(false); \
+		return; \
 	} while (0)
 #define rz_return_val_if_reached(val) \
 	do { \
 		assert(false); \
+		return (val); \
 	} while (0)
 
 #define rz_goto_if_fail(expr, where) \

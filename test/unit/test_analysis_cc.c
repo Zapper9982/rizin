@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2020 Florian Märkl <info@florianmaerkl.de>
 // SPDX-License-Identifier: LGPL-3.0-only
 
-#include <rz_analysis.h>
+#include "analysis_private.h"
 
 #include "minunit.h"
 #include "test_sdb.h"
@@ -46,10 +46,20 @@ static RzAnalysis *ref_analysis_self_err() {
 
 bool test_rz_analysis_cc_set() {
 	RzAnalysis *analysis = ref_analysis();
+	Sdb *analysis_cc = rz_analysis_get_sdb_cc(analysis);
 
 	Sdb *ref = ref_db();
-	assert_sdb_eq(analysis->sdb_cc, ref, "set cc");
+	assert_sdb_eq(analysis_cc, ref, "set cc");
 	sdb_free(ref);
+
+	mu_assert_true(rz_analysis_cc_set(analysis, "rax empty()"), "set empty cc");
+	mu_assert_eq(rz_analysis_cc_max_arg(analysis, "empty"), 0, "empty cc has no arguments");
+	mu_assert_null(rz_analysis_cc_arg(analysis, "empty", 0), "empty cc has no argument register");
+	mu_assert_true(rz_analysis_cc_set(analysis, "rax spaces(   )"), "set whitespace-only cc");
+	mu_assert_eq(rz_analysis_cc_max_arg(analysis, "spaces"), 0, "whitespace is not an argument");
+	mu_assert_true(rz_analysis_cc_set(analysis, "rax stack_only(stack)"), "set stack-only cc");
+	mu_assert_eq(rz_analysis_cc_max_arg(analysis, "stack_only"), 0, "stack is not a register argument");
+	mu_assert_streq(rz_analysis_cc_arg(analysis, "stack_only", 0), "stack", "stack fallback");
 
 	rz_analysis_free(analysis);
 	mu_end;
@@ -57,9 +67,10 @@ bool test_rz_analysis_cc_set() {
 
 bool test_rz_analysis_cc_set_self_err() {
 	RzAnalysis *analysis = ref_analysis_self_err();
+	Sdb *analysis_cc = rz_analysis_get_sdb_cc(analysis);
 
 	Sdb *ref = ref_db_self_err();
-	assert_sdb_eq(analysis->sdb_cc, ref, "set cc");
+	assert_sdb_eq(analysis_cc, ref, "set cc");
 	sdb_free(ref);
 
 	rz_analysis_free(analysis);
@@ -94,9 +105,10 @@ bool test_rz_analysis_cc_get_self_err() {
 
 bool test_rz_analysis_cc_del() {
 	RzAnalysis *analysis = ref_analysis();
+	Sdb *analysis_cc = rz_analysis_get_sdb_cc(analysis);
 	rz_analysis_cc_del(analysis, "sectarian");
 	Sdb *ref = sdb_new0();
-	assert_sdb_eq(analysis->sdb_cc, ref, "deleted");
+	assert_sdb_eq(analysis_cc, ref, "deleted");
 	sdb_free(ref);
 	rz_analysis_free(analysis);
 	mu_end;

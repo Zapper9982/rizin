@@ -17,7 +17,7 @@ RZ_IPI bool omap_stream_parse(RzPdb *pdb, RzPdbMsfStream *stream) {
 		return false;
 	}
 	if (!s->entries) {
-		s->entries = rz_list_new();
+		s->entries = rz_list_newf(free);
 	}
 	ut32 size = rz_buf_size(buf);
 	ut32 read_len = 0;
@@ -25,12 +25,14 @@ RZ_IPI bool omap_stream_parse(RzPdb *pdb, RzPdbMsfStream *stream) {
 		OmapEntry *entry = RZ_NEW0(OmapEntry);
 		if (!entry) {
 			rz_list_free(s->entries);
+			s->entries = NULL;
 			return false;
 		}
 		if (!rz_buf_read_le32(buf, &entry->from) ||
 			!rz_buf_read_le32(buf, &entry->to)) {
 			free(entry);
 			rz_list_free(s->entries);
+			s->entries = NULL;
 			return false;
 		}
 		read_len += sizeof(ut32) * 2;
@@ -43,12 +45,8 @@ RZ_IPI void omap_stream_free(RzPdbOmapStream *stream) {
 	if (!stream) {
 		return;
 	}
-	OmapEntry *entry;
-	RzListIter *it;
-	rz_list_foreach (stream->entries, it, entry) {
-		RZ_FREE(entry);
-	}
 	rz_list_free(stream->entries);
+	free(stream->froms);
 	free(stream);
 }
 
@@ -88,10 +86,11 @@ static ut64 pdb_omap_remap(RZ_NONNULL RzPdbOmapStream *omap_stream, ut64 address
 			return -1;
 		}
 		it = rz_list_iterator(omap_stream->entries);
-		while (rz_list_iter_next(it)) {
-			omap_entry = (OmapEntry *)rz_list_iter_get(it);
+		while (it) {
+			omap_entry = (OmapEntry *)rz_list_val(it);
 			omap_stream->froms[i] = omap_entry->from;
 			i++;
+			it = rz_list_next(it);
 		}
 	}
 
